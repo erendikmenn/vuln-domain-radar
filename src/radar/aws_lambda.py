@@ -8,6 +8,11 @@ Event shape (all keys optional)::
 
     {"steps": ["ct", "nrd", "enrich", "classify", "alert", "correlate"],
      "nrd_date": "2026-11-26", "max_logs": 10, "max_entries": 5000}
+
+The hourly schedule sends ``{"scheduled": true}``: every hour runs the
+default steps, and the run at ``RADAR_DAILY_HOUR`` (UTC) also ingests
+yesterday's newly registered domains and checks NVD for matches. A single
+hourly schedule (with retries off) means two invocations never overlap.
 """
 
 from __future__ import annotations
@@ -27,6 +32,12 @@ log.setLevel(logging.INFO)
 
 DB_PATH = "/tmp/radar.db"
 DEFAULT_STEPS = ["ct", "enrich", "classify", "alert"]
+
+
+def scheduled_steps(now: datetime, daily_hour: int) -> list[str]:
+    if now.hour == daily_hour:
+        return ["ct", "nrd", "enrich", "classify", "alert", "correlate"]
+    return list(DEFAULT_STEPS)
 
 
 def _load_secrets() -> None:
@@ -51,7 +62,10 @@ def _download(s3, bucket: str, key: str) -> None:
 
 def handler(event: dict | None, context: object = None) -> dict:
     event = event or {}
-    steps = event.get("steps") or DEFAULT_STEPS
+    if event.get("scheduled"):
+        steps = scheduled_steps(datetime.now(UTC), int(os.environ.get("RADAR_DAILY_HOUR", "6")))
+    else:
+        steps = event.get("steps") or DEFAULT_STEPS
     bucket = os.environ["RADAR_BUCKET"]
     key = os.environ.get("RADAR_STATE_KEY", "state/radar.db")
     min_score = float(os.environ.get("RADAR_ALERT_MIN_SCORE", "0.7"))
@@ -74,9 +88,13 @@ def handler(event: dict | None, context: object = None) -> dict:
             )
             result["nrd"] = pipeline.ingest_nrd(store, day)
         if "enrich" in steps:
-            result["enriched"] = pipeline.enrich_pending(store, limit=300)
+            result["enriched"] = pipeline.enrich_pending(
+                store, limit=int(os.environ.get("RADAR_ENRICH_LIMIT", "150"))
+            )
         if "classify" in steps:
-            result["classified"] = pipeline.classify_pending(store, limit=300)
+            result["classified"] = pipeline.classify_pending(
+                store, limit=int(os.environ.get("RADAR_CLASSIFY_LIMIT", "100"))
+            )
         if "alert" in steps:
             result["alerts"] = pipeline.send_alerts(store, min_score)
         if "correlate" in steps:

@@ -48,3 +48,10 @@ def test_handler_persists_state_between_runs(tmp_path, monkeypatch):
 
     (tmp_path / "radar.db").write_bytes(s3.objects["state/radar.db"])
     assert Store(tmp_path / "radar.db").get("foo2shell") is not None
+
+
+def test_scheduled_steps_add_daily_work_once_a_day():
+    assert aws_lambda.scheduled_steps(datetime(2026, 11, 27, 6, 0, tzinfo=UTC), 6) == [
+        "ct", "nrd", "enrich", "classify", "alert", "correlate",
+    ]
+    assert "nrd" not in aws_lambda.scheduled_steps(datetime(2026, 11, 27, 7, 0, tzinfo=UTC), 6)
