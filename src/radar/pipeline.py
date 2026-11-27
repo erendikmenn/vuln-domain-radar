@@ -12,7 +12,7 @@ import httpx
 from radar import cve, filters, notify
 from radar.enrich import USER_AGENT, enrich
 from radar.sources import DomainEvent
-from radar.sources import ct, nrd
+from radar.sources import ct, nrd, smet
 from radar.store import Store
 
 log = logging.getLogger("radar")
@@ -72,9 +72,32 @@ def ingest_ct(store: Store, max_logs: int | None = None, max_entries: int = 5000
     return total_seen, total_added
 
 
-def ingest_nrd(store: Store, day: date) -> tuple[int, int]:
-    with http_client() as client:
-        return ingest(store, nrd.fetch_day(client, day))
+NRD_FEEDS = {
+    "smet": smet.iter_day,
+    "whoisds": nrd.fetch_day,
+}
+
+
+def ingest_nrd(
+    store: Store, day: date, feeds: Iterable[str] = ("smet", "whoisds")
+) -> tuple[int, int]:
+    """Ingest one day from each newly-registered-domain feed.
+
+    The feeds overlap only partly (WhoisDS carries ccTLDs that smet.cz lacks
+    and vice versa), so both are read; duplicates collapse on the brand label.
+    """
+    total_seen = total_added = 0
+    with httpx.Client(timeout=120.0, follow_redirects=True) as client:
+        for name in feeds:
+            try:
+                seen, added = ingest(store, NRD_FEEDS[name](client, day))
+            except httpx.HTTPError as exc:
+                log.warning("skip NRD feed %s: %s", name, exc)
+                continue
+            log.info("%s %s: %d names, %d new candidates", name, day, seen, added)
+            total_seen += seen
+            total_added += added
+    return total_seen, total_added
 
 
 def enrich_pending(store: Store, limit: int = 100) -> int:

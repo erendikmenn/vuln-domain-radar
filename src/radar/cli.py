@@ -30,6 +30,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("ingest-nrd", help="read a day of newly registered domains")
     p.add_argument("--date", type=date.fromisoformat, default=None, help="YYYY-MM-DD (default: yesterday)")
+    p.add_argument("--feeds", default="smet,whoisds", help="comma separated: smet,whoisds")
 
     p = sub.add_parser("enrich", help="DNS + front page snapshot for new candidates")
     p.add_argument("--limit", type=int, default=100)
@@ -70,7 +71,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "ingest-ct":
             print("seen=%d added=%d" % pipeline.ingest_ct(store, args.max_logs, args.max_entries))
         elif args.cmd == "ingest-nrd":
-            print("seen=%d added=%d" % pipeline.ingest_nrd(store, args.date or _yesterday()))
+            print("seen=%d added=%d" % pipeline.ingest_nrd(
+                store, args.date or _yesterday(), args.feeds.split(",")
+            ))
         elif args.cmd == "enrich":
             print(f"enriched={pipeline.enrich_pending(store, args.limit)}")
         elif args.cmd == "classify":

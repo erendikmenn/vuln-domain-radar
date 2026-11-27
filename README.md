@@ -23,7 +23,8 @@ NRD listesi ┘        (filters.py)            (enrich.py)      (classify.py)   
 | Modül | Ne yapar |
 |---|---|
 | `sources/ct.py` | Google log listesindeki RFC 6962 CT loglarının başını okur, sertifikalardaki domain'leri çıkarır |
-| `sources/nrd.py` | WhoisDS ücretsiz günlük yeni domain listesini indirir |
+| `sources/smet.py` | smet.cz ücretsiz yeni domain listesi (gün içinde birkaç kez güncellenir, ~1.500 uzantı) |
+| `sources/nrd.py` | WhoisDS ücretsiz günlük yeni domain listesi (smet.cz'de olmayan .cn, .de, .ru gibi uzantıları tamamlar) |
 | `filters.py` | `x2shell`, `xbleed`, `cve-YYYY-N` gibi kalıplar + zayıf kelimeler; yaygın masum kelimeleri eler |
 | `enrich.py` | Pasif kontrol: DNS çözümü ve ön sayfanın başlığı/metni (tarama yok) |
 | `classify.py` | Claude Opus 5.5 (Bedrock), JSON şemalı karar: olasılık, ürün, açık türü, tahmini ciddiyet |
@@ -79,6 +80,11 @@ o da (ya da OpenRouter'da ilk model) reddederse aday "refused" olarak kaydedilir
 ## Bilinen sınırlar / yapılacaklar
 
 - Sadece klasik RFC 6962 loglar okunuyor; yeni "static CT API" (tiled) logları için ayrı okuyucu gerek.
-- NRD kaynağı ücretsiz WhoisDS beslemesi; kapsamı kısmi, bir gün gecikmeli. ICANN CZDS eklenebilir.
+- Ücretsiz yeni domain listeleri ülke uzantılarında (.io, .sh, .de) zayıf. ICANN CZDS veya ücretli bir besleme eklenebilir.
 - Domain almadan GitHub Pages vb. kullanan duyurular sadece CT üzerinden (alt domain olarak) yakalanır.
 - AWS'e taşıma: Fargate (CT dinleyici) + Lambda + DynamoDB + EventBridge.
+
+## Veri kaynakları ve atıf
+
+Yeni kayıtlı domain verisi kısmen [smet.cz](https://smet.cz/nrd/) tarafından CC BY 4.0 lisansıyla
+sağlanmaktadır.
