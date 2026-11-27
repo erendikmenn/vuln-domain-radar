@@ -20,6 +20,11 @@ def format_alert(c: dict) -> str:
         lines.append(f"Olası tür: {verdict['vuln_class']}")
     if verdict.get("severity_guess"):
         lines.append(f"Tahmini ciddiyet: {verdict['severity_guess']}")
+    stage = {"upcoming": "henüz duyurulmamış", "recent": "yeni duyurulmuş"}.get(
+        verdict.get("disclosure_stage", "")
+    )
+    if stage:
+        lines.append(f"Aşama: {stage}")
     if verdict.get("rationale"):
         lines.append(f"Gerekçe: {verdict['rationale']}")
     return "\n".join(lines)

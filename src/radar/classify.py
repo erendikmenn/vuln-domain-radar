@@ -20,6 +20,7 @@ DEFAULT_MODELS = {
     "openrouter": "anthropic/claude-opus-5.5",
 }
 FALLBACK_MODEL = "anthropic.claude-opus-4-8"
+HISTORICAL_CAP = 0.4
 
 
 def backend() -> str:
@@ -57,6 +58,11 @@ Scoring guidance for `confidence` (0 to 1):
   deployed product or protocol, and nothing on the page contradicts it.
 - 0.5-0.8 : plausible pattern but the product is obscure, or evidence is thin.
 - below 0.3 : clearly something else.
+Set `disclosure_stage`: "upcoming" when the site looks prepared but the
+details are not public yet (placeholder, countdown, empty page, no CVE),
+"recent" when the write-up is public and from roughly the last 30 days,
+"historical" when it describes an older, long-known vulnerability, and
+"not_applicable" when it is not a disclosure site at all.
 Use empty strings when a field is unknown."""
 
 VERDICT_SCHEMA = {
@@ -81,6 +87,10 @@ VERDICT_SCHEMA = {
             "type": "string",
             "enum": ["critical", "high", "medium", "low", "unknown"],
         },
+        "disclosure_stage": {
+            "type": "string",
+            "enum": ["upcoming", "recent", "historical", "not_applicable"],
+        },
         "rationale": {"type": "string"},
     },
     "required": [
@@ -89,6 +99,7 @@ VERDICT_SCHEMA = {
         "product",
         "vuln_class",
         "severity_guess",
+        "disclosure_stage",
         "rationale",
     ],
     "additionalProperties": False,
@@ -153,5 +164,8 @@ def classify(candidate: dict, client, model: str | None = None) -> Verdict:
     score = float(data["confidence"]) if data["likely_disclosure"] else min(
         float(data["confidence"]), 0.3
     )
+    if data.get("disclosure_stage") == "historical":
+        # A real disclosure site, but no early warning left to give.
+        score = min(score, HISTORICAL_CAP)
     return Verdict(data=data, score=max(0.0, min(1.0, score)))
 

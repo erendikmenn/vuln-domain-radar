@@ -42,6 +42,7 @@ VERDICT = {
     "product": "React Server Components",
     "vuln_class": "remote_code_execution",
     "severity_guess": "critical",
+    "disclosure_stage": "upcoming",
     "rationale": "x2shell pattern around a widely deployed framework",
 }
 
@@ -91,3 +92,8 @@ def test_backend_selection(monkeypatch):
     assert type(c.make_client()).__name__ == "Anthropic"
     monkeypatch.setenv("RADAR_BACKEND", "bedrock")
     assert c.backend() == "bedrock"
+
+
+def test_historical_disclosure_is_capped():
+    client, _ = fake_client(text_response({**VERDICT, "disclosure_stage": "historical"}))
+    assert classify(CAND, client, model="m").score == 0.4
