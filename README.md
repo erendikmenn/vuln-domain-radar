@@ -2,18 +2,33 @@
 
 Erken uyarı aracı: büyük, "markalı" güvenlik açıkları (ör. `xyz2shell`, `xbleed`) duyurulmadan
 genellikle 2-3 hafta önce açıklama sitesi için domain alınır ve HTTPS sertifikası çıkarılır.
-Bu araç yeni kayıtlı domain'leri ve Certificate Transparency loglarını izleyip bu adayları yakalar.
+Bu araç Certificate Transparency loglarını ve yeni kayıtlı domain listelerini izleyip bu adayları
+yakalar, Claude ile ayıklar ve açık yayınlandığında gerçek CVE/CVSS ile eşleştirir.
+
+> Not: Bu bir tahmin aracıdır. Domain kaydı anında CVSS yoktur; skor, ismin ve sayfanın
+> görünümünden yapılan bir tahmindir. Mevcut zafiyet takibinin yerine değil, yanına konur.
 
 ## Akış
 
 ```
-kaynaklar (CT logları, yeni domain listesi)
-   → kaba anahtar kelime filtresi
-   → zenginleştirme (DNS, HTTP başlığı)
-   → Claude (Bedrock) sınıflandırması
-   → kayıt (SQLite) + uyarı (stdout / Slack)
-   → CVE eşleştirme (CVE.org / NVD) ile gerçek CVSS ve öncü süre ölçümü
+CT logları ─┐
+            ├─► anahtar kelime filtresi ─► DNS + ön sayfa ─► Claude (Bedrock) ─► uyarı (stdout / Slack)
+NRD listesi ┘        (filters.py)            (enrich.py)      (classify.py)       (notify.py)
+                                                                    │
+                                     SQLite (store.py) ◄────────────┘
+                                            │
+                                            └─► NVD eşleştirme (cve.py): gerçek CVSS + kaç gün önce yakalandı
 ```
+
+| Modül | Ne yapar |
+|---|---|
+| `sources/ct.py` | Google log listesindeki RFC 6962 CT loglarının başını okur, sertifikalardaki domain'leri çıkarır |
+| `sources/nrd.py` | WhoisDS ücretsiz günlük yeni domain listesini indirir |
+| `filters.py` | `x2shell`, `xbleed`, `cve-YYYY-N` gibi kalıplar + zayıf kelimeler; yaygın masum kelimeleri eler |
+| `enrich.py` | Pasif kontrol: DNS çözümü ve ön sayfanın başlığı/metni (tarama yok) |
+| `classify.py` | Claude Opus 5.5 (Bedrock), JSON şemalı karar: olasılık, ürün, açık türü, tahmini ciddiyet |
+| `cve.py` | NVD API ile eşleştirme, CVSS ve öncü süre (lead time) |
+| `store.py` | SQLite: adaylar, kararlar, CT okuma konumu |
 
 ## Kurulum
 
@@ -21,3 +36,47 @@ kaynaklar (CT logları, yeni domain listesi)
 uv sync
 uv run pytest
 ```
+
+## Kullanım
+
+```bash
+# Tek bir ismi filtreyle puanla
+uv run radar check react2shell.com
+
+# CT loglarından yeni girdileri oku (her logdan en fazla 5000 girdi)
+uv run radar -v ingest-ct --max-logs 10
+
+# Dünkü yeni domain listesini oku
+uv run radar ingest-nrd
+
+# Adımlar tek tek
+uv run radar enrich
+uv run radar classify
+uv run radar alert --min-score 0.7
+uv run radar correlate
+
+# Hepsi birden (cron için)
+uv run radar run --nrd
+
+# Sonuçlar
+uv run radar list --min-score 0.5
+```
+
+### Ortam değişkenleri
+
+| Değişken | Açıklama |
+|---|---|
+| `AWS_REGION` | Bedrock bölgesi (varsayılan `us-east-1`). AWS kimlik bilgileri standart zincirden okunur |
+| `RADAR_MODEL` | Bedrock model ID'si (varsayılan `anthropic.claude-opus-5-5`) |
+| `SLACK_WEBHOOK_URL` | Ayarlıysa uyarılar Slack'e de gider |
+| `NVD_API_KEY` | NVD API anahtarı (opsiyonel, rate limit'i yükseltir) |
+
+Claude reddederse (`stop_reason: refusal`) istek istemci tarafında Opus 4.8'e düşer; o da
+reddederse aday "refused" olarak kaydedilir ve pipeline durmaz.
+
+## Bilinen sınırlar / yapılacaklar
+
+- Sadece klasik RFC 6962 loglar okunuyor; yeni "static CT API" (tiled) logları için ayrı okuyucu gerek.
+- NRD kaynağı ücretsiz WhoisDS beslemesi; kapsamı kısmi, bir gün gecikmeli. ICANN CZDS eklenebilir.
+- Domain almadan GitHub Pages vb. kullanan duyurular sadece CT üzerinden (alt domain olarak) yakalanır.
+- AWS'e taşıma: Fargate (CT dinleyici) + Lambda + DynamoDB + EventBridge.
