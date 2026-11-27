@@ -84,6 +84,31 @@ o da (ya da OpenRouter'da ilk model) reddederse aday "refused" olarak kaydedilir
 - Domain almadan GitHub Pages vb. kullanan duyurular sadece CT üzerinden (alt domain olarak) yakalanır.
 - AWS'e taşıma: Fargate (CT dinleyici) + Lambda + DynamoDB + EventBridge.
 
+## AWS'de çalıştırma
+
+`deploy/template.yaml` tek bir CloudFormation stack'i kurar:
+
+- **Lambda** (`vuln-domain-radar`, Python 3.12, arm64): her saat başı +5 dk çalışır. Her saat CT
+  loglarını okur, adayları zenginleştirir, sınıflandırır, uyarı yollar. Günde bir kez
+  (`DailyHourUtc`, varsayılan 06 UTC) yeni domain listelerini de okur ve NVD eşleştirmesi yapar.
+- **S3 bucket**: SQLite durum dosyası (`state/radar.db`), sürümlü ve şifreli.
+- **SNS topic**: uyarılar; `AlertEmail` verilirse e-posta aboneliği.
+- **EventBridge Scheduler**: tek saatlik tetikleyici, yeniden deneme kapalı (çalışmalar üst üste binmez).
+
+OpenRouter anahtarı SSM Parameter Store'da SecureString olarak durur:
+
+```bash
+aws ssm put-parameter --name /vuln-domain-radar/openrouter-api-key --type SecureString --value "$OPENROUTER_API_KEY"
+```
+
+Kurulum ve elle bir çalıştırma:
+
+```bash
+AWS_PROFILE=<profil> deploy/deploy.sh AlertEmail=ekip@ornek.com
+aws lambda invoke --function-name vuln-domain-radar --payload '{"steps":["nrd","enrich","classify","alert"]}' \
+  --cli-binary-format raw-in-base64-out out.json
+```
+
 ## Veri kaynakları ve atıf
 
 Yeni kayıtlı domain verisi kısmen [smet.cz](https://smet.cz/nrd/) tarafından CC BY 4.0 lisansıyla
