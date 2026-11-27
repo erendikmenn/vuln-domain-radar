@@ -66,13 +66,15 @@ uv run radar list --min-score 0.5
 
 | Değişken | Açıklama |
 |---|---|
+| `RADAR_BACKEND` | `openrouter` veya `bedrock`. Boşsa `OPENROUTER_API_KEY` varsa OpenRouter, yoksa Bedrock |
+| `OPENROUTER_API_KEY` | OpenRouter anahtarı (Anthropic uyumlu Messages endpoint'i kullanılır) |
 | `AWS_REGION` | Bedrock bölgesi (varsayılan `us-east-1`). AWS kimlik bilgileri standart zincirden okunur |
-| `RADAR_MODEL` | Bedrock model ID'si (varsayılan `anthropic.claude-opus-5-5`) |
+| `RADAR_MODEL` | Model ID'si (varsayılan Bedrock'ta `anthropic.claude-opus-5-5`, OpenRouter'da `anthropic/claude-opus-5.5`) |
 | `SLACK_WEBHOOK_URL` | Ayarlıysa uyarılar Slack'e de gider |
 | `NVD_API_KEY` | NVD API anahtarı (opsiyonel, rate limit'i yükseltir) |
 
-Claude reddederse (`stop_reason: refusal`) istek istemci tarafında Opus 4.8'e düşer; o da
-reddederse aday "refused" olarak kaydedilir ve pipeline durmaz.
+Bedrock'ta Claude reddederse (`stop_reason: refusal`) istek istemci tarafında Opus 4.8'e düşer;
+o da (ya da OpenRouter'da ilk model) reddederse aday "refused" olarak kaydedilir ve pipeline durmaz.
 
 ## Bilinen sınırlar / yapılacaklar
 

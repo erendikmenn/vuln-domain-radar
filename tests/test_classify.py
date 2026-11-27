@@ -75,3 +75,19 @@ def test_prompt_wraps_candidate_as_data():
     prompt = build_prompt(CAND)
     assert "<candidate>" in prompt
     assert "react2shell.com" in prompt
+
+
+def test_backend_selection(monkeypatch):
+    from radar import classify as c
+
+    monkeypatch.delenv("RADAR_BACKEND", raising=False)
+    monkeypatch.delenv("RADAR_MODEL", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    assert c.backend() == "bedrock"
+    assert c.default_model() == "anthropic.claude-opus-5-5"
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test")
+    assert c.backend() == "openrouter"
+    assert c.default_model() == "anthropic/claude-opus-5.5"
+    assert type(c.make_client()).__name__ == "Anthropic"
+    monkeypatch.setenv("RADAR_BACKEND", "bedrock")
+    assert c.backend() == "bedrock"

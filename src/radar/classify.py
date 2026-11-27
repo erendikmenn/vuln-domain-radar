@@ -1,4 +1,4 @@
-"""Claude (on Amazon Bedrock) classifier for pre-filtered candidates.
+"""Claude classifier (Amazon Bedrock or OpenRouter) for pre-filtered candidates.
 
 The keyword filter is noisy by design. Claude looks at the name, the matched
 rules and the passive enrichment, and decides whether the domain looks like a
@@ -12,10 +12,28 @@ import json
 import os
 from dataclasses import dataclass
 
-from anthropic import AnthropicBedrockMantle, BetaRefusalFallbackMiddleware
+from anthropic import Anthropic, AnthropicBedrockMantle, BetaRefusalFallbackMiddleware
 
-DEFAULT_MODEL = "anthropic.claude-opus-5-5"
+OPENROUTER_BASE_URL = "https://openrouter.ai/api"
+DEFAULT_MODELS = {
+    "bedrock": "anthropic.claude-opus-5-5",
+    "openrouter": "anthropic/claude-opus-5.5",
+}
 FALLBACK_MODEL = "anthropic.claude-opus-4-8"
+
+
+def backend() -> str:
+    """``RADAR_BACKEND`` wins; otherwise OpenRouter when its key is set, else Bedrock."""
+    explicit = os.environ.get("RADAR_BACKEND")
+    if explicit:
+        if explicit not in DEFAULT_MODELS:
+            raise ValueError(f"RADAR_BACKEND must be one of {sorted(DEFAULT_MODELS)}")
+        return explicit
+    return "openrouter" if os.environ.get("OPENROUTER_API_KEY") else "bedrock"
+
+
+def default_model() -> str:
+    return os.environ.get("RADAR_MODEL") or DEFAULT_MODELS[backend()]
 
 SYSTEM_PROMPT = """\
 You triage newly seen internet domain names for a defensive security team.
@@ -84,8 +102,19 @@ class Verdict:
     refused: bool = False
 
 
-def make_client(region: str | None = None) -> AnthropicBedrockMantle:
-    """Bedrock client with a client-side refusal fallback to the previous Opus."""
+def make_client(region: str | None = None):
+    """Anthropic SDK client for the selected backend.
+
+    OpenRouter exposes an Anthropic-compatible Messages endpoint, so the same
+    SDK and request shape work there. On Bedrock a client-side refusal
+    fallback to the previous Opus is registered.
+    """
+    if backend() == "openrouter":
+        return Anthropic(
+            base_url=OPENROUTER_BASE_URL,
+            auth_token=os.environ["OPENROUTER_API_KEY"],
+            api_key=None,
+        )
     return AnthropicBedrockMantle(
         aws_region=region or os.environ.get("AWS_REGION", "us-east-1"),
         middleware=[BetaRefusalFallbackMiddleware([{"model": FALLBACK_MODEL}])],
@@ -106,7 +135,7 @@ def build_prompt(candidate: dict) -> str:
 
 def classify(candidate: dict, client, model: str | None = None) -> Verdict:
     response = client.beta.messages.create(
-        model=model or os.environ.get("RADAR_MODEL", DEFAULT_MODEL),
+        model=model or default_model(),
         max_tokens=2048,
         system=SYSTEM_PROMPT,
         output_config={
