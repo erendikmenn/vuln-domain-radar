@@ -73,7 +73,10 @@ def test_refusal_is_recorded_not_raised():
 
 
 def test_prompt_wraps_candidate_as_data():
-    prompt = build_prompt(CAND)
+    from datetime import date
+
+    prompt = build_prompt(CAND, today=date(2026, 11, 27))
+    assert prompt.startswith("Today is 2026-11-27.")
     assert "<candidate>" in prompt
     assert "react2shell.com" in prompt
 

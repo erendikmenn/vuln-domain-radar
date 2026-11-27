@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass
+from datetime import UTC, date, datetime
 
 from anthropic import Anthropic, AnthropicBedrockMantle, BetaRefusalFallbackMiddleware
 
@@ -132,7 +133,8 @@ def make_client(region: str | None = None):
     )
 
 
-def build_prompt(candidate: dict) -> str:
+def build_prompt(candidate: dict, today: date | None = None) -> str:
+    today = today or datetime.now(UTC).date()
     payload = {
         "domain": candidate["domain"],
         "brand_label": candidate["label"],
@@ -141,7 +143,7 @@ def build_prompt(candidate: dict) -> str:
         "matched_rules": candidate.get("reasons", []),
         "front_page": candidate.get("enrichment"),
     }
-    return "Classify this domain.\n\n<candidate>\n" + json.dumps(payload, indent=2) + "\n</candidate>"
+    return f"Today is {today.isoformat()}. Classify this domain.\n\n<candidate>\n" + json.dumps(payload, indent=2) + "\n</candidate>"
 
 
 def classify(candidate: dict, client, model: str | None = None) -> Verdict:
