@@ -38,7 +38,9 @@ class Enrichment:
 def resolve(domain: str) -> list[str]:
     try:
         infos = socket.getaddrinfo(domain, None)
-    except (socket.gaierror, UnicodeError):
+    except (OSError, UnicodeError):
+        # gaierror is the usual case; Lambda can also raise plain OSError
+        # (e.g. EBUSY) for some names. Treat both as "does not resolve".
         return []
     return sorted({info[4][0] for info in infos})
 

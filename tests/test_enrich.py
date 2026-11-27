@@ -33,3 +33,11 @@ def test_enrich_falls_back_to_http(monkeypatch):
     assert result.http_status == 200
     assert result.title == "Foo2Shell"
     assert result.error is None
+
+
+def test_resolve_treats_oserror_as_unresolved(monkeypatch):
+    def boom(*a, **k):
+        raise OSError(16, "Device or resource busy")
+
+    monkeypatch.setattr(enrich_mod.socket, "getaddrinfo", boom)
+    assert enrich_mod.resolve("weird.example") == []

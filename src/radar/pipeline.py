@@ -106,7 +106,12 @@ def enrich_pending(store: Store, limit: int = 100) -> int:
         for cand in store.unclassified(limit):
             if cand.get("enrichment") is not None:
                 continue
-            store.set_enrichment(cand["label"], enrich(cand["domain"], c).to_dict())
+            try:
+                result = enrich(cand["domain"], c).to_dict()
+            except Exception as exc:  # one odd domain must not stop the run
+                log.warning("enrich failed for %s: %s", cand["domain"], exc)
+                result = {"resolves": False, "addresses": [], "error": f"{type(exc).__name__}: {exc}"}
+            store.set_enrichment(cand["label"], result)
             done += 1
     return done
 
