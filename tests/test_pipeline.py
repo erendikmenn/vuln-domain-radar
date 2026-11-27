@@ -1,0 +1,35 @@
+from datetime import UTC, datetime
+from types import SimpleNamespace
+
+from radar import pipeline
+from radar.classify import Verdict
+from radar.sources import DomainEvent
+from radar.store import Store
+
+
+def ev(domain):
+    return DomainEvent(domain=domain, source="ct", seen_at=datetime(2026, 11, 1, tzinfo=UTC))
+
+
+def test_ingest_keeps_only_new_candidates(tmp_path):
+    store = Store(tmp_path / "p.db")
+    seen, added = pipeline.ingest(
+        store, [ev("example.com"), ev("foo2shell.com"), ev("www.foo2shell.com"), ev("barbleed.io")]
+    )
+    assert (seen, added) == (4, 2)
+    assert {c["label"] for c in store.all()} == {"foo2shell", "barbleed"}
+
+
+def test_classify_then_alert(tmp_path, monkeypatch, capsys):
+    store = Store(tmp_path / "p.db")
+    pipeline.ingest(store, [ev("foo2shell.com"), ev("barbleed.io")])
+
+    def fake_classify(cand, client):
+        high = cand["label"] == "foo2shell"
+        return Verdict(data={"likely_disclosure": high}, score=0.9 if high else 0.2)
+
+    monkeypatch.setattr("radar.classify.classify", fake_classify)
+    assert pipeline.classify_pending(store, client=SimpleNamespace()) == 2
+    assert pipeline.send_alerts(store, min_score=0.7) == 1
+    assert "foo2shell.com" in capsys.readouterr().out
+    assert pipeline.send_alerts(store, min_score=0.7) == 0

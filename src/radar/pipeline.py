@@ -1,0 +1,131 @@
+"""Pipeline steps wiring sources, filter, enrichment, classifier and alerts."""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Iterable
+from datetime import date
+
+import httpx
+
+from radar import cve, filters, notify
+from radar.enrich import USER_AGENT, enrich
+from radar.sources import DomainEvent
+from radar.sources import ct, nrd
+from radar.store import Store
+
+log = logging.getLogger("radar")
+
+
+def http_client() -> httpx.Client:
+    return httpx.Client(timeout=15.0, headers={"User-Agent": USER_AGENT})
+
+
+def ingest(store: Store, events: Iterable[DomainEvent]) -> tuple[int, int]:
+    """Pre-filter events and store new candidates. Returns (seen, added)."""
+    seen = added = 0
+    for event in events:
+        seen += 1
+        cand = filters.is_candidate(event.domain)
+        if cand is None:
+            continue
+        if store.add_candidate(
+            label=cand.label,
+            domain=cand.domain,
+            product_hint=cand.product_hint,
+            source=event.source,
+            seen_at=event.seen_at,
+            prefilter=cand.score,
+            reasons=cand.reasons,
+        ):
+            added += 1
+            log.info("candidate %s (%s)", cand.domain, ",".join(cand.reasons))
+    return seen, added
+
+
+def ingest_ct(store: Store, max_logs: int | None = None, max_entries: int = 5000) -> tuple[int, int]:
+    total_seen = total_added = 0
+    with http_client() as client:
+        logs = ct.usable_logs(client)[:max_logs] if max_logs else ct.usable_logs(client)
+        for log_ in logs:
+            last = store.ct_last_index(log_.url)
+            newest = last
+
+            def events():
+                nonlocal newest
+                for index, event in ct.poll_log(client, log_, last, max_entries=max_entries):
+                    newest = index if newest is None else max(newest, index)
+                    yield event
+
+            try:
+                seen, added = ingest(store, events())
+            except httpx.HTTPError as exc:
+                log.warning("skip CT log %s: %s", log_.description, exc)
+                continue
+            finally:
+                if newest is not None and newest != last:
+                    store.set_ct_last_index(log_.url, newest)
+            total_seen += seen
+            total_added += added
+            log.info("%s: %d names, %d new candidates", log_.description, seen, added)
+    return total_seen, total_added
+
+
+def ingest_nrd(store: Store, day: date) -> tuple[int, int]:
+    with http_client() as client:
+        return ingest(store, nrd.fetch_day(client, day))
+
+
+def enrich_pending(store: Store, limit: int = 100) -> int:
+    done = 0
+    with httpx.Client(timeout=8.0, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as c:
+        for cand in store.unclassified(limit):
+            if cand.get("enrichment") is not None:
+                continue
+            store.set_enrichment(cand["label"], enrich(cand["domain"], c).to_dict())
+            done += 1
+    return done
+
+
+def classify_pending(store: Store, limit: int = 50, client=None) -> int:
+    from radar.classify import classify, make_client
+
+    client = client or make_client()
+    done = 0
+    for cand in store.unclassified(limit):
+        verdict = classify(cand, client)
+        store.set_verdict(cand["label"], verdict.data, verdict.score)
+        done += 1
+        if verdict.refused:
+            log.warning("classifier refused %s (%s)", cand["domain"], verdict.data.get("category"))
+    return done
+
+
+def send_alerts(store: Store, min_score: float = 0.7) -> int:
+    sent = 0
+    for cand in store.pending_alerts(min_score):
+        notify.send(cand)
+        store.mark_alerted(cand["label"])
+        sent += 1
+    return sent
+
+
+def correlate(store: Store, min_score: float = 0.5, delay: float = 6.0) -> int:
+    """Match flagged candidates to CVEs. ``delay`` respects NVD's public rate limit."""
+    found = 0
+    with http_client() as client:
+        for i, cand in enumerate(store.without_cve(min_score)):
+            if i:
+                time.sleep(delay)
+            try:
+                match = cve.match_candidate(client, cand)
+            except httpx.HTTPError as exc:
+                log.warning("NVD lookup failed for %s: %s", cand["label"], exc)
+                continue
+            if match:
+                store.set_cve(cand["label"], match.cve_id, match.cvss, match.published)
+                lead = cve.lead_time_days(cand["first_seen"], match.published)
+                log.info("%s -> %s (CVSS %s, %.1f days early)", cand["domain"], match.cve_id, match.cvss, lead)
+                found += 1
+    return found
