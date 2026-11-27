@@ -33,6 +33,15 @@ def format_alert(c: dict) -> str:
 def send(c: dict, webhook_url: str | None = None, client: httpx.Client | None = None) -> None:
     text = format_alert(c)
     print(text, end="\n\n")
+    topic = os.environ.get("RADAR_SNS_TOPIC_ARN")
+    if topic:
+        import boto3
+
+        boto3.client("sns").publish(
+            TopicArn=topic,
+            Subject=f"vuln-domain-radar: {c['domain']}"[:100],
+            Message=text,
+        )
     webhook_url = webhook_url or os.environ.get("SLACK_WEBHOOK_URL")
     if not webhook_url:
         return

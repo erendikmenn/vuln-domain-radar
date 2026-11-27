@@ -29,3 +29,20 @@ def test_send_posts_to_slack(capsys):
     send(CAND, webhook_url="https://hooks.slack.test/x")
     assert "foo2shell.com" in json.loads(route.calls[0].request.content)["text"]
     assert "foo2shell.com" in capsys.readouterr().out
+
+
+def test_send_publishes_to_sns(monkeypatch, capsys):
+    published = []
+
+    class FakeSNS:
+        def publish(self, **kwargs):
+            published.append(kwargs)
+
+    import boto3
+
+    monkeypatch.setattr(boto3, "client", lambda name: FakeSNS())
+    monkeypatch.setenv("RADAR_SNS_TOPIC_ARN", "arn:aws:sns:eu-central-1:1:t")
+    monkeypatch.delenv("SLACK_WEBHOOK_URL", raising=False)
+    send(CAND)
+    assert published[0]["TopicArn"].endswith(":t")
+    assert "foo2shell.com" in published[0]["Message"]
