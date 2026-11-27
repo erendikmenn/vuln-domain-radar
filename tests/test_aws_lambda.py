@@ -1,0 +1,50 @@
+from datetime import UTC, datetime
+
+from radar import aws_lambda, pipeline
+from radar.sources import DomainEvent
+from radar.store import Store
+
+
+class FakeS3:
+    """In-memory stand-in for the two S3 calls the handler makes."""
+
+    def __init__(self):
+        self.objects: dict[str, bytes] = {}
+
+    def download_file(self, bucket, key, path):
+        from botocore.exceptions import ClientError
+
+        if key not in self.objects:
+            raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
+        with open(path, "wb") as f:
+            f.write(self.objects[key])
+
+    def upload_file(self, path, bucket, key):
+        with open(path, "rb") as f:
+            self.objects[key] = f.read()
+
+
+def test_handler_persists_state_between_runs(tmp_path, monkeypatch):
+    s3 = FakeS3()
+    monkeypatch.setattr(aws_lambda, "DB_PATH", str(tmp_path / "radar.db"))
+    monkeypatch.setattr(aws_lambda.boto3, "client", lambda name: s3)
+    monkeypatch.setenv("RADAR_BUCKET", "b")
+    monkeypatch.delenv("RADAR_OPENROUTER_PARAM", raising=False)
+
+    def fake_nrd(store, day):
+        ev = DomainEvent("foo2shell.com", "smet", datetime(2026, 11, 26, tzinfo=UTC))
+        return pipeline.ingest(store, [ev])
+
+    monkeypatch.setattr(pipeline, "ingest_nrd", fake_nrd)
+
+    first = aws_lambda.handler({"steps": ["nrd"], "nrd_date": "2026-11-26"})
+    assert first["nrd"] == (1, 1)
+    assert "state/radar.db" in s3.objects
+
+    # Fresh /tmp, as on a cold start: state must come back from "S3".
+    (tmp_path / "radar.db").unlink()
+    second = aws_lambda.handler({"steps": ["nrd"], "nrd_date": "2026-11-26"})
+    assert second["nrd"] == (1, 0)
+
+    (tmp_path / "radar.db").write_bytes(s3.objects["state/radar.db"])
+    assert Store(tmp_path / "radar.db").get("foo2shell") is not None
