@@ -63,3 +63,25 @@ def test_no_match_returns_none():
 
 def test_lead_time_days():
     assert lead_time_days(CAND["first_seen"], "2026-11-18T00:00:00.000") == 17.0
+
+
+def test_page_cve_ids_from_title_and_text():
+    cand = {"enrichment": {"title": "NFS2ROOT (cve-2026-99362)", "text_snippet": "see CVE-2026-99362 and CVE-2025-1234"}}
+    from radar.cve import page_cve_ids
+
+    assert page_cve_ids(cand) == ["CVE-2026-99362", "CVE-2025-1234"]
+    assert page_cve_ids({"enrichment": None}) == []
+
+
+@respx.mock
+def test_match_uses_cve_id_on_page_before_keyword_search():
+    route = respx.get(NVD_URL, params={"cveId": "CVE-2026-99362"}).mock(
+        return_value=httpx.Response(
+            200, json={"vulnerabilities": [{"cve": {"id": "CVE-2026-99362", "published": "2026-11-19T00:00:00.000", "metrics": {}}}]}
+        )
+    )
+    cand = dict(CAND, enrichment={"title": "NFS2ROOT (CVE-2026-99362)"})
+    with httpx.Client() as client:
+        match = match_candidate(client, cand)
+    assert route.called
+    assert (match.cve_id, match.cvss, match.matched_by) == ("CVE-2026-99362", None, "page")

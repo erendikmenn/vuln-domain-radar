@@ -170,12 +170,18 @@ def send_alerts(store: Store, min_score: float = 0.7) -> int:
 
 
 def correlate(store: Store, min_score: float = 0.5, delay: float = 6.0) -> int:
-    """Match flagged candidates to CVEs. ``delay`` respects NVD's public rate limit."""
+    """Match flagged candidates to CVEs. ``delay`` respects NVD's public rate limit.
+
+    Also re-checks earlier matches that NVD had not scored yet, so the CVSS
+    fills in once NVD analyses the CVE.
+    """
     found = 0
+    calls = 0
     with http_client() as client:
-        for i, cand in enumerate(store.without_cve(min_score)):
-            if i:
+        for cand in store.without_cve(min_score):
+            if calls:
                 time.sleep(delay)
+            calls += 1
             try:
                 match = cve.match_candidate(client, cand)
             except httpx.HTTPError as exc:
@@ -184,6 +190,22 @@ def correlate(store: Store, min_score: float = 0.5, delay: float = 6.0) -> int:
             if match:
                 store.set_cve(cand["label"], match.cve_id, match.cvss, match.published)
                 lead = cve.lead_time_days(cand["first_seen"], match.published)
-                log.info("%s -> %s (CVSS %s, %.1f days early)", cand["domain"], match.cve_id, match.cvss, lead)
+                log.info(
+                    "%s -> %s via %s (CVSS %s, lead time %+.1f days)",
+                    cand["domain"], match.cve_id, match.matched_by, match.cvss, lead,
+                )
                 found += 1
+        for cand in store.missing_cvss():
+            if calls:
+                time.sleep(delay)
+            calls += 1
+            try:
+                record = cve.lookup(client, cand["cve_id"])
+            except httpx.HTTPError as exc:
+                log.warning("NVD lookup failed for %s: %s", cand["cve_id"], exc)
+                continue
+            score = cve.base_score(record) if record else None
+            if score is not None:
+                store.set_cve(cand["label"], cand["cve_id"], score, record["published"])
+                log.info("%s now scored CVSS %s", cand["cve_id"], score)
     return found

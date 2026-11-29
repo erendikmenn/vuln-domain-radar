@@ -47,3 +47,15 @@ def test_classify_failure_leaves_candidate_for_next_run(tmp_path, monkeypatch):
     monkeypatch.setattr("radar.classify.classify", flaky)
     assert pipeline.classify_pending(store, client=SimpleNamespace()) == 1
     assert [c["label"] for c in store.unclassified()] == ["barbleed"]
+
+
+def test_correlate_fills_cvss_once_nvd_scores_it(tmp_path, monkeypatch):
+    store = Store(tmp_path / "p.db")
+    pipeline.ingest(store, [ev("foo2shell.com")])
+    store.set_verdict("foo2shell", {}, 0.9)
+    store.set_cve("foo2shell", "CVE-2026-1", None, "2026-11-19T00:00:00.000")
+    record = {"id": "CVE-2026-1", "published": "2026-11-19T00:00:00.000",
+              "metrics": {"cvssMetricV31": [{"type": "Primary", "cvssData": {"baseScore": 9.8}}]}}
+    monkeypatch.setattr("radar.cve.lookup", lambda client, cve_id: record)
+    pipeline.correlate(store, delay=0)
+    assert store.get("foo2shell")["cvss"] == 9.8

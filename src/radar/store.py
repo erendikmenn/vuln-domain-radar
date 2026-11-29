@@ -115,6 +115,13 @@ class Store:
         ).fetchall()
         return [_row(r) for r in rows]
 
+    def missing_cvss(self) -> list[dict]:
+        """Matched CVEs that NVD had not scored yet when we found them."""
+        rows = self.conn.execute(
+            "SELECT * FROM candidates WHERE cve_id IS NOT NULL AND cvss IS NULL"
+        ).fetchall()
+        return [_row(r) for r in rows]
+
     def all(self, min_score: float = 0.0) -> list[dict]:
         rows = self.conn.execute(
             "SELECT * FROM candidates WHERE COALESCE(llm_score, prefilter) >= ? "
