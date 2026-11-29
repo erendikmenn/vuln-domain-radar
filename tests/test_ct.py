@@ -77,3 +77,23 @@ def test_poll_log_reads_from_last_index():
     assert route.calls[0].request.url.params["end"] == "11"
     assert [i for i, _ in results] == [10, 11]
     assert results[0][1].domain == "a2shell.com"
+
+
+@respx.mock
+def test_poll_log_stops_at_time_budget(monkeypatch):
+    log = CTLog("slow", "https://ct.example/log/")
+    der = make_cert(["a2shell.com"])
+    respx.get("https://ct.example/log/ct/v1/get-sth").mock(
+        return_value=httpx.Response(200, json={"tree_size": 100})
+    )
+    route = respx.get("https://ct.example/log/ct/v1/get-entries").mock(
+        return_value=httpx.Response(
+            200, json={"entries": [{"leaf_input": x509_leaf(der, 0), "extra_data": ""}] * 10}
+        )
+    )
+    clock = iter([0.0, 1.0, 100.0])  # deadline set, first batch ok, then over budget
+    monkeypatch.setattr("radar.sources.ct.time.monotonic", lambda: next(clock))
+    with httpx.Client() as client:
+        results = list(poll_log(client, log, last_index=-1, batch=10, time_budget=30))
+    assert route.call_count == 1
+    assert [i for i, _ in results] == list(range(10))

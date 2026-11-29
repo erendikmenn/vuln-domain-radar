@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import struct
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -120,12 +121,21 @@ def poll_log(
     batch: int = 256,
     backfill: int = 1000,
     max_entries: int = 20000,
+    time_budget: float | None = None,
 ) -> Iterator[tuple[int, DomainEvent]]:
-    """Read new entries since ``last_index`` (or the last ``backfill`` on first run)."""
+    """Read new entries since ``last_index`` (or the last ``backfill`` on first run).
+
+    ``time_budget`` (seconds) stops before the next batch once exceeded, so one
+    slow or rate-limiting log cannot eat the whole run; the caller saves the
+    last index and the next run carries on from there.
+    """
+    deadline = time.monotonic() + time_budget if time_budget else None
     size = tree_size(client, log)
     start = (last_index + 1) if last_index is not None else max(0, size - backfill)
     stop = min(size - 1, start + max_entries - 1)
     while start <= stop:
+        if deadline is not None and time.monotonic() > deadline:
+            return
         end = min(stop, start + batch - 1)
         got_any = False
         last_seen = start - 1

@@ -44,7 +44,15 @@ def ingest(store: Store, events: Iterable[DomainEvent]) -> tuple[int, int]:
     return seen, added
 
 
-def ingest_ct(store: Store, max_logs: int | None = None, max_entries: int = 5000) -> tuple[int, int]:
+CT_LOG_BUDGET = 60.0  # seconds per log per run; slow logs resume next run
+
+
+def ingest_ct(
+    store: Store,
+    max_logs: int | None = None,
+    max_entries: int = 5000,
+    log_budget: float | None = CT_LOG_BUDGET,
+) -> tuple[int, int]:
     total_seen = total_added = 0
     with http_client() as client:
         logs = ct.usable_logs(client)[:max_logs] if max_logs else ct.usable_logs(client)
@@ -54,7 +62,9 @@ def ingest_ct(store: Store, max_logs: int | None = None, max_entries: int = 5000
 
             def events():
                 nonlocal newest
-                for index, event in ct.poll_log(client, log_, last, max_entries=max_entries):
+                for index, event in ct.poll_log(
+                    client, log_, last, max_entries=max_entries, time_budget=log_budget
+                ):
                     newest = index if newest is None else max(newest, index)
                     yield event
 
