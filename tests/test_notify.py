@@ -46,3 +46,10 @@ def test_send_publishes_to_sns(monkeypatch, capsys):
     send(CAND)
     assert published[0]["TopicArn"].endswith(":t")
     assert "foo2shell.com" in published[0]["Message"]
+
+
+def test_format_alert_attributes_feed_and_shows_cve():
+    text = format_alert(dict(CAND, source="smet", cve_id="CVE-2026-1", cvss=None))
+    assert "smet.cz (CC BY 4.0)" in text
+    assert "CVE-2026-1 (CVSS henüz yok)" in text
+    assert "smet.cz" not in format_alert(CAND)

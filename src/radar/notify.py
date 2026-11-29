@@ -7,6 +7,12 @@ import os
 import httpx
 
 
+ATTRIBUTION = {
+    "smet": "Domain verisi: smet.cz (CC BY 4.0) https://smet.cz/nrd/",
+    "nrd": "Domain verisi: WhoisDS.com https://www.whoisds.com/newly-registered-domains",
+}
+
+
 def format_alert(c: dict) -> str:
     verdict = c.get("verdict") or {}
     lines = [
@@ -27,6 +33,10 @@ def format_alert(c: dict) -> str:
         lines.append(f"Aşama: {stage}")
     if verdict.get("rationale"):
         lines.append(f"Gerekçe: {verdict['rationale']}")
+    if c.get("cve_id"):
+        lines.append(f"CVE: {c['cve_id']} (CVSS {c.get('cvss') or 'henüz yok'})")
+    if c["source"] in ATTRIBUTION:
+        lines.append(ATTRIBUTION[c["source"]])
     return "\n".join(lines)
 
 

@@ -111,5 +111,12 @@ aws lambda invoke --function-name vuln-domain-radar --payload '{"steps":["nrd","
 
 ## Veri kaynakları ve atıf
 
-Yeni kayıtlı domain verisi kısmen [smet.cz](https://smet.cz/nrd/) tarafından CC BY 4.0 lisansıyla
-sağlanmaktadır.
+Yeni kayıtlı domain verisi şu kaynaklardan gelir:
+
+- [smet.cz](https://smet.cz/nrd/), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) lisansıyla.
+- [WhoisDS.com](https://www.whoisds.com/newly-registered-domains) ücretsiz günlük listesi.
+- Sertifika verisi herkese açık Certificate Transparency loglarından (Google, Cloudflare, DigiCert,
+  Sectigo, TrustAsia) okunur. CVE ve CVSS bilgisi [NVD](https://nvd.nist.gov/) API'sinden gelir;
+  bu ürün NVD API'sini kullanır ancak NVD tarafından onaylanmış veya sertifikalandırılmış değildir.
+
+Bu kaynaklardan gelen her uyarı, ilgili kaynağın atfını mesajın sonunda taşır.
