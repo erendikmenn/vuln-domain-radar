@@ -33,3 +33,17 @@ def test_classify_then_alert(tmp_path, monkeypatch, capsys):
     assert pipeline.send_alerts(store, min_score=0.7) == 1
     assert "foo2shell.com" in capsys.readouterr().out
     assert pipeline.send_alerts(store, min_score=0.7) == 0
+
+
+def test_classify_failure_leaves_candidate_for_next_run(tmp_path, monkeypatch):
+    store = Store(tmp_path / "p.db")
+    pipeline.ingest(store, [ev("foo2shell.com"), ev("barbleed.io")])
+
+    def flaky(cand, client):
+        if cand["label"] == "barbleed":
+            raise RuntimeError("upstream 529")
+        return Verdict(data={"likely_disclosure": True}, score=0.9)
+
+    monkeypatch.setattr("radar.classify.classify", flaky)
+    assert pipeline.classify_pending(store, client=SimpleNamespace()) == 1
+    assert [c["label"] for c in store.unclassified()] == ["barbleed"]

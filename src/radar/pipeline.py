@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date
 
 import httpx
@@ -110,33 +111,52 @@ def ingest_nrd(
     return total_seen, total_added
 
 
-def enrich_pending(store: Store, limit: int = 100) -> int:
+WORKERS = 8  # parallel DNS/HTTP checks and classifier calls; DB writes stay on this thread
+
+
+def _enrich_one(domain: str, client: httpx.Client) -> dict:
+    try:
+        return enrich(domain, client).to_dict()
+    except Exception as exc:  # one odd domain must not stop the run
+        log.warning("enrich failed for %s: %s", domain, exc)
+        return {"resolves": False, "addresses": [], "error": f"{type(exc).__name__}: {exc}"}
+
+
+def enrich_pending(store: Store, limit: int = 100, workers: int = WORKERS) -> int:
+    todo = [c for c in store.unclassified(limit) if c.get("enrichment") is None]
     done = 0
-    with httpx.Client(timeout=8.0, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as c:
-        for cand in store.unclassified(limit):
-            if cand.get("enrichment") is not None:
-                continue
-            try:
-                result = enrich(cand["domain"], c).to_dict()
-            except Exception as exc:  # one odd domain must not stop the run
-                log.warning("enrich failed for %s: %s", cand["domain"], exc)
-                result = {"resolves": False, "addresses": [], "error": f"{type(exc).__name__}: {exc}"}
-            store.set_enrichment(cand["label"], result)
+    with (
+        httpx.Client(timeout=8.0, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as c,
+        ThreadPoolExecutor(max_workers=workers) as pool,
+    ):
+        futures = {pool.submit(_enrich_one, cand["domain"], c): cand for cand in todo}
+        for fut in as_completed(futures):
+            store.set_enrichment(futures[fut]["label"], fut.result())
             done += 1
     return done
 
 
-def classify_pending(store: Store, limit: int = 50, client=None) -> int:
-    from radar.classify import classify, make_client
+def classify_pending(store: Store, limit: int = 50, client=None, workers: int = WORKERS) -> int:
+    from radar import classify as classify_mod
 
-    client = client or make_client()
+    client = client or classify_mod.make_client()
     done = 0
-    for cand in store.unclassified(limit):
-        verdict = classify(cand, client)
-        store.set_verdict(cand["label"], verdict.data, verdict.score)
-        done += 1
-        if verdict.refused:
-            log.warning("classifier refused %s (%s)", cand["domain"], verdict.data.get("category"))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(classify_mod.classify, cand, client): cand
+            for cand in store.unclassified(limit)
+        }
+        for fut in as_completed(futures):
+            cand = futures[fut]
+            try:
+                verdict = fut.result()
+            except Exception as exc:  # leave it unclassified; the next run retries
+                log.warning("classify failed for %s: %s", cand["domain"], exc)
+                continue
+            store.set_verdict(cand["label"], verdict.data, verdict.score)
+            done += 1
+            if verdict.refused:
+                log.warning("classifier refused %s (%s)", cand["domain"], verdict.data.get("category"))
     return done
 
 
