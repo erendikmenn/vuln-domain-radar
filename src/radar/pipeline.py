@@ -327,16 +327,29 @@ def send_alerts(store: Store, min_score: float = 0.7) -> int:
     return sent
 
 
-def _watch_snapshot(e: dict) -> dict:
+def _watch_snapshot(e: dict, before: dict | None = None) -> dict:
     from radar.enrich import page_class
 
+    cls = page_class(e)
     return {
-        "class": page_class(e),
+        "class": cls,
+        # A site that was live once and then times out is flaky, not new:
+        # only the first time it goes live counts.
+        "ever_live": cls == "live" or bool(before and before.get("ever_live")),
         "title": e.get("title"),
         "text_hash": e.get("text_hash"),
         # Older snapshots have no cve_ids; read ids from title/snippet too.
         "cve_ids": cve.page_cve_ids({"enrichment": e}),
     }
+
+
+def _watch_events(before: dict, after: dict) -> list[tuple[str, dict]]:
+    events = []
+    if after["class"] == "live" and not before.get("ever_live"):
+        events.append(("site_live", {"before": before["class"], "title": after["title"]}))
+    if after["cve_ids"] and not before["cve_ids"]:
+        events.append(("cve_on_page", {"cve_ids": after["cve_ids"]}))
+    return events
 
 
 def recheck_watchlist(
@@ -348,16 +361,18 @@ def recheck_watchlist(
 ) -> int:
     """Re-check watched sites; return the number of new watch events.
 
-    A site going from dead/parked to live, or a CVE id appearing on it,
+    A site going live for the first time, or a CVE id appearing on it,
     raises one event per kind. The candidate is then re-classified on the
     new page; if Claude now finds it irrelevant the event is dropped, and if
     the candidate never alerted but now scores high, the regular alert fires
-    instead of a second message.
+    instead of a second message. A failed or refused re-classification
+    keeps the old verdict and still reports the change. The first check of
+    a candidate enriched before page fingerprints existed only records a
+    baseline, since its old snapshot is not comparable.
     """
     from radar import classify as classify_mod
 
     watched = store.watched()
-    fresh: list[tuple[dict, dict]] = []
     with httpx.Client(timeout=8.0, follow_redirects=True, headers={"User-Agent": user_agent()}) as c:
         pool = ThreadPoolExecutor(max_workers=workers)
         futures = {pool.submit(_enrich_one, cand["domain"], c): cand for cand in watched}
@@ -367,26 +382,35 @@ def recheck_watchlist(
     for cand, enrichment in fresh:
         if deadline is not None and time.monotonic() > deadline:
             break
-        before = cand.get("watch_state") or _watch_snapshot(cand.get("enrichment") or {})
-        after = _watch_snapshot(enrichment)
-        store.set_watch_state(cand["label"], after)
-        events = []
-        if before["class"] in ("dead", "parked") and after["class"] == "live":
-            events.append(("site_live", {"before": before["class"], "title": after["title"]}))
-        if after["cve_ids"] and not before["cve_ids"]:
-            events.append(("cve_on_page", {"cve_ids": after["cve_ids"]}))
+        old = cand.get("enrichment") or {}
+        before = cand.get("watch_state")
+        if before is None and "text_hash" not in old:
+            store.set_watch_state(cand["label"], _watch_snapshot(enrichment))
+            continue
+        before = before or _watch_snapshot(old)
+        after = _watch_snapshot(enrichment, before)
+        events = _watch_events(before, after)
         if not events:
+            store.set_watch_state(cand["label"], after)
             continue
 
-        store.set_enrichment(cand["label"], enrichment)
-        client = client or classify_mod.make_client()
-        verdict = classify_mod.classify({**cand, "enrichment": enrichment}, client)
-        store.set_verdict(cand["label"], verdict.data, verdict.score)
-        stage = verdict.data.get("disclosure_stage")
-        if verdict.score < 0.5 or stage in ("historical", "not_applicable"):
-            log.info("watch: %s changed but no longer looks relevant", cand["domain"])
-            continue
-        merged = cand.get("alerted_at") is None and verdict.score >= min_score
+        score = cand.get("llm_score") or 0.0
+        try:
+            client = client or classify_mod.make_client()
+            verdict = classify_mod.classify({**cand, "enrichment": enrichment}, client)
+        except Exception as exc:
+            log.warning("watch: re-classify failed for %s: %s", cand["domain"], exc)
+            verdict = None
+        if verdict is not None and not verdict.refused:
+            store.set_verdict(cand["label"], verdict.data, verdict.score)
+            score = verdict.score
+            stage = verdict.data.get("disclosure_stage")
+            if score < 0.5 or stage in ("historical", "not_applicable"):
+                log.info("watch: %s changed but no longer looks relevant", cand["domain"])
+                store.set_enrichment(cand["label"], enrichment)
+                store.set_watch_state(cand["label"], after)
+                continue
+        merged = cand.get("alerted_at") is None and score >= min_score
         for kind, detail in events:
             detail["score_before"] = cand.get("llm_score")
             if store.add_watch_event(cand["label"], kind, detail):
@@ -394,6 +418,9 @@ def recheck_watchlist(
                 log.info("watch: %s %s", kind, cand["domain"])
                 if merged:  # the regular, richer alert covers it
                     store.mark_watch_alerted(cand["label"], kind)
+        # Only now, so a crash above lets tomorrow's check see the change again.
+        store.set_enrichment(cand["label"], enrichment)
+        store.set_watch_state(cand["label"], after)
     return new_events
 
 

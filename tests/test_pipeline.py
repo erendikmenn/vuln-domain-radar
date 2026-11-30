@@ -133,7 +133,8 @@ def _watched(store, label, enrichment, score=0.8, alerted=True):
 
 LIVE = {"resolves": True, "http_status": 200, "title": "AcmeBleed (CVE-2026-11111)",
         "text_snippet": "advisory " * 60, "words": 300, "text_hash": "b", "cve_ids": ["CVE-2026-11111"]}
-PARKED = {"resolves": True, "http_status": 200, "title": "acmebleed.com", "text_snippet": "This domain is for sale"}
+PARKED = {"resolves": True, "http_status": 200, "title": "acmebleed.com",
+          "text_snippet": "This domain is for sale", "words": 5, "text_hash": "a", "cve_ids": []}
 
 
 def test_recheck_raises_site_live_and_cve_once(tmp_path, monkeypatch, capsys):
@@ -202,3 +203,48 @@ def test_classify_stops_waiting_at_deadline(tmp_path, monkeypatch):
     release.set()
     assert done == 1
     assert [c["label"] for c in store.unclassified()] == ["redisbleed"]
+
+
+def test_legacy_snapshot_only_sets_a_baseline(tmp_path, monkeypatch):
+    store = Store(tmp_path / "p.db")
+    _watched(store, "acmebleed", {"resolves": True, "http_status": 200, "title": "x", "text_snippet": "short"})
+    monkeypatch.setattr(pipeline, "_enrich_one", lambda domain, client: dict(LIVE))
+    monkeypatch.setattr("radar.classify.classify", lambda *a: (_ for _ in ()).throw(AssertionError))
+    assert pipeline.recheck_watchlist(store, client=SimpleNamespace()) == 0
+    assert store.get("acmebleed")["watch_state"]["class"] == "live"
+
+
+def test_flaky_site_does_not_fire_site_live_again(tmp_path, monkeypatch):
+    store = Store(tmp_path / "p.db")
+    _watched(store, "acmebleed", PARKED)
+    pages = iter([dict(LIVE, cve_ids=[], title="AcmeBleed"), {"resolves": True, "http_status": None},
+                  dict(LIVE, cve_ids=[], title="AcmeBleed")])
+    monkeypatch.setattr(pipeline, "_enrich_one", lambda domain, client: next(pages))
+    monkeypatch.setattr("radar.classify.classify",
+                        lambda cand, client: Verdict(data={"disclosure_stage": "upcoming"}, score=0.9))
+    assert pipeline.recheck_watchlist(store, client=SimpleNamespace()) == 1   # live: event
+    assert pipeline.recheck_watchlist(store, client=SimpleNamespace()) == 0   # timeout
+    assert pipeline.recheck_watchlist(store, client=SimpleNamespace()) == 0   # back: no new event
+
+
+def test_failed_reclassify_keeps_verdict_and_still_reports(tmp_path, monkeypatch):
+    store = Store(tmp_path / "p.db")
+    _watched(store, "acmebleed", PARKED)
+    monkeypatch.setattr(pipeline, "_enrich_one", lambda domain, client: dict(LIVE))
+
+    def broken(cand, client):
+        raise RuntimeError("529 overloaded")
+
+    monkeypatch.setattr("radar.classify.classify", broken)
+    assert pipeline.recheck_watchlist(store, client=SimpleNamespace()) == 2
+    assert store.get("acmebleed")["llm_score"] == 0.8
+
+
+def test_refused_reclassify_does_not_drop_candidate(tmp_path, monkeypatch):
+    store = Store(tmp_path / "p.db")
+    _watched(store, "acmebleed", PARKED)
+    monkeypatch.setattr(pipeline, "_enrich_one", lambda domain, client: dict(LIVE))
+    monkeypatch.setattr("radar.classify.classify",
+                        lambda cand, client: Verdict(data={"refused": True}, score=0.0, refused=True))
+    assert pipeline.recheck_watchlist(store, client=SimpleNamespace()) == 2
+    assert "acmebleed" in store.watched_labels()
