@@ -138,3 +138,22 @@ def test_ct_vocabulary_is_clean():
 
     assert len(CT_PRODUCT_VOCAB) == len(set(CT_PRODUCT_VOCAB))
     assert all(re.fullmatch(r"[a-z0-9]+", v) for v in CT_PRODUCT_VOCAB)
+
+
+@pytest.mark.parametrize(
+    ("domain", "product"),
+    [("log4shell.com", "log"), ("spring4shell.io", "spring"), ("citrixbleed2.com", "citrix"),
+     ("proxyshell.com", "proxy"), ("exchange-shell.net", "exchange")],
+)
+def test_filter_catches_known_real_names(domain, product):
+    from radar.filters import PREFILTER, is_candidate_ct
+
+    cand = is_candidate(domain)
+    assert cand and cand.product_hint == product
+    assert is_candidate_ct(domain)
+    assert PREFILTER.search(domain)
+
+
+@pytest.mark.parametrize("domain", ["powershell.com", "seashell.com", "nutshell.io"])
+def test_product_shell_needs_a_known_product(domain):
+    assert is_candidate(domain) is None

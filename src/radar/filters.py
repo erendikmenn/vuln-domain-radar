@@ -33,13 +33,15 @@ X_SUFFIXES = (
 )
 CVE_PREFIX = r"cve-?(?:19|20)[0-9]{2}"
 
-X_SUFFIX_RE = re.compile(r"^(?P<product>[a-z0-9]{3,})-?(?:" + "|".join(X_SUFFIXES) + r")$")
+# "citrixbleed2": an optional digit for sequels.
+X_SUFFIX_RE = re.compile(r"^(?P<product>[a-z0-9]{3,})-?(?:" + "|".join(X_SUFFIXES) + r")\d?$")
 
 # Strong signals: classic branded-vulnerability naming patterns.
 STRONG_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "x2shell",
-        re.compile(r"^(?P<product>[a-z0-9]{2,})-?(?:2|to)-?(?:" + "|".join(X2_TARGETS) + r")$"),
+        # 2/to/4: "react2shell", "nginx-to-root", "log4shell", "spring4shell"
+        re.compile(r"^(?P<product>[a-z0-9]{2,})-?(?:2|4|to)-?(?:" + "|".join(X2_TARGETS) + r")$"),
     ),
     ("x-suffix", X_SUFFIX_RE),
     ("cve-id", re.compile(r"cve-?(?P<year>(?:19|20)\d{2})-?(?P<num>\d{4,7})")),
@@ -54,7 +56,7 @@ WEAK_TOKENS = ("rce", "pwn", "exploit", "vuln", "zeroday", "0day", "poc", "shell
 # substrings) or through two weak tokens (each is listed here). Matching is
 # case-insensitive and unanchored, so it may only over-match, never miss.
 _PREFILTER_SRC = "|".join(
-    [CVE_PREFIX, *X_SUFFIXES, r"(?:2|to)-?own", *(re.escape(t) for t in WEAK_TOKENS)]
+    [CVE_PREFIX, *X_SUFFIXES, r"(?:2|4|to)-?own", *(re.escape(t) for t in WEAK_TOKENS)]
 )
 PREFILTER = re.compile(_PREFILTER_SRC, re.I)
 PREFILTER_BYTES = re.compile(_PREFILTER_SRC.encode(), re.I)
@@ -127,6 +129,16 @@ def score(domain: str) -> Candidate:
             product = m.groupdict().get("product")
             if product and not cand.product_hint:
                 cand.product_hint = product
+
+    # "proxyshell": a known product directly followed by "shell".
+    if label.endswith("shell") and not cand.reasons:
+        from radar.ct_vocab import CT_PRODUCT_VOCAB_SET
+
+        product = label[: -len("shell")].rstrip("-")
+        if product in CT_PRODUCT_VOCAB_SET:
+            cand.score = STRONG_SCORE
+            cand.reasons.append("pattern:product-shell")
+            cand.product_hint = product
 
     if any(word in label for word in BENIGN_WORDS):
         if cand.score < STRONG_SCORE:
