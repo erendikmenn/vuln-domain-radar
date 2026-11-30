@@ -24,21 +24,41 @@ HOSTING_SUFFIXES = (
 
 MULTI_PART_TLDS = ("co.uk", "com.tr", "com.au", "co.jp", "com.br", "org.uk", "net.tr")
 
+# Building blocks of the branded-vulnerability patterns. PREFILTER below is
+# derived from the same tuples, so the two can never drift apart.
+X2_TARGETS = ("shell", "root", "own", "pwn", "rce")
+X_SUFFIXES = (
+    "bleed", "hammer", "jacking", "smash", "spill", "shock",
+    "poison", "break", "escape", "leak", "doom", "storm",
+)
+CVE_PREFIX = r"cve-?(?:19|20)[0-9]{2}"
+
 # Strong signals: classic branded-vulnerability naming patterns.
 STRONG_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("x2shell", re.compile(r"^(?P<product>[a-z0-9]{2,})-?(?:2|to)-?(?:shell|root|own|pwn|rce)$")),
+    (
+        "x2shell",
+        re.compile(r"^(?P<product>[a-z0-9]{2,})-?(?:2|to)-?(?:" + "|".join(X2_TARGETS) + r")$"),
+    ),
     (
         "x-suffix",
-        re.compile(
-            r"^(?P<product>[a-z0-9]{3,})-?"
-            r"(?:bleed|hammer|jacking|smash|spill|shock|poison|break|escape|leak|doom|storm)$"
-        ),
+        re.compile(r"^(?P<product>[a-z0-9]{3,})-?(?:" + "|".join(X_SUFFIXES) + r")$"),
     ),
     ("cve-id", re.compile(r"cve-?(?P<year>(?:19|20)\d{2})-?(?P<num>\d{4,7})")),
 ]
 
 # Weak signals: suspicious tokens anywhere in the name.
 WEAK_TOKENS = ("rce", "pwn", "exploit", "vuln", "zeroday", "0day", "poc", "shell", "root", "bleed")
+
+# Necessary condition for is_candidate(), cheap enough to run on every name
+# from the CT firehose (millions per hour). A name can only reach
+# REPORT_THRESHOLD through a strong pattern (each contains one of these
+# substrings) or through two weak tokens (each is listed here). Matching is
+# case-insensitive and unanchored, so it may only over-match, never miss.
+_PREFILTER_SRC = "|".join(
+    [CVE_PREFIX, *X_SUFFIXES, r"(?:2|to)-?own", *(re.escape(t) for t in WEAK_TOKENS)]
+)
+PREFILTER = re.compile(_PREFILTER_SRC, re.I)
+PREFILTER_BYTES = re.compile(_PREFILTER_SRC.encode(), re.I)
 
 # Common words that contain weak tokens but are almost never disclosure sites.
 BENIGN_WORDS = (

@@ -55,3 +55,35 @@ def test_single_weak_token_stays_below_threshold():
 def test_multiple_weak_tokens_add_up():
     cand = is_candidate("pwn-exploit-lab.com")
     assert cand is not None
+
+
+def test_prefilter_never_drops_a_candidate():
+    import itertools
+    import random
+
+    from radar.filters import PREFILTER, PREFILTER_BYTES, WEAK_TOKENS, X2_TARGETS, X_SUFFIXES
+
+    names = []
+    for product in ("react", "nfs", "IIS", "kube-api"):
+        for t in X2_TARGETS:
+            names += [f"{product}2{t}.com", f"{product}-to-{t}.io", f"www.{product}TO{t.upper()}.dev"]
+        names += [f"{product}{s}.com" for s in X_SUFFIXES]
+        names += [f"{product}-{s.upper()}.net" for s in X_SUFFIXES]
+    names += [f"{a}{b}.com" for a, b in itertools.permutations(WEAK_TOKENS, 2)]
+    names += ["cve-2026-12345.com", "CVE202612345.org", "rcexploit.com"]
+    rng = random.Random(7)
+    pieces = [*WEAK_TOKENS, *X2_TARGETS, *X_SUFFIXES, "2", "to", "-", "cve", "2026", "a", "x9", "shellfish"]
+    names += ["".join(rng.choices(pieces, k=rng.randint(1, 4))) + ".com" for _ in range(20000)]
+
+    candidates = [n for n in names if is_candidate(n)]
+    assert len(candidates) > 1000
+    for name in candidates:
+        assert PREFILTER.search(name), name
+        assert PREFILTER_BYTES.search(name.encode()), name
+
+
+def test_prefilter_skips_ordinary_names():
+    from radar.filters import PREFILTER
+
+    assert not PREFILTER.search("example.com")
+    assert not PREFILTER.search("mail.google.com")
