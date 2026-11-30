@@ -236,6 +236,7 @@ def ingest_nrd(
     return total_seen, total_added
 
 
+ALERT_MIN_SCORE = 0.7
 WORKERS = 8  # parallel DNS/HTTP checks and classifier calls; DB writes stay on this thread
 
 
@@ -291,7 +292,75 @@ def send_alerts(store: Store, min_score: float = 0.7) -> int:
         notify.send(cand)
         store.mark_alerted(cand["label"])
         sent += 1
+    for event in store.pending_watch_events():
+        notify.send_text(
+            notify.format_watch_alert(event), f"vuln-domain-radar: {event['domain']} uyanıyor"
+        )
+        store.mark_watch_alerted(event["label"], event["kind"])
+        sent += 1
     return sent
+
+
+def _watch_snapshot(e: dict) -> dict:
+    from radar.enrich import page_class
+
+    return {
+        "class": page_class(e),
+        "title": e.get("title"),
+        "text_hash": e.get("text_hash"),
+        # Older snapshots have no cve_ids; read ids from title/snippet too.
+        "cve_ids": cve.page_cve_ids({"enrichment": e}),
+    }
+
+
+def recheck_watchlist(store: Store, client=None, workers: int = WORKERS) -> int:
+    """Re-check watched sites; return the number of new watch events.
+
+    A site going from dead/parked to live, or a CVE id appearing on it,
+    raises one event per kind. The candidate is then re-classified on the
+    new page; if Claude now finds it irrelevant the event is dropped, and if
+    the candidate never alerted but now scores high, the regular alert fires
+    instead of a second message.
+    """
+    from radar import classify as classify_mod
+
+    watched = store.watched()
+    with (
+        httpx.Client(timeout=8.0, follow_redirects=True, headers={"User-Agent": user_agent()}) as c,
+        ThreadPoolExecutor(max_workers=workers) as pool,
+    ):
+        fresh = list(pool.map(lambda cand: _enrich_one(cand["domain"], c), watched))
+
+    new_events = 0
+    for cand, enrichment in zip(watched, fresh):
+        before = cand.get("watch_state") or _watch_snapshot(cand.get("enrichment") or {})
+        after = _watch_snapshot(enrichment)
+        store.set_watch_state(cand["label"], after)
+        events = []
+        if before["class"] in ("dead", "parked") and after["class"] == "live":
+            events.append(("site_live", {"before": before["class"], "title": after["title"]}))
+        if after["cve_ids"] and not before["cve_ids"]:
+            events.append(("cve_on_page", {"cve_ids": after["cve_ids"]}))
+        if not events:
+            continue
+
+        store.set_enrichment(cand["label"], enrichment)
+        client = client or classify_mod.make_client()
+        verdict = classify_mod.classify({**cand, "enrichment": enrichment}, client)
+        store.set_verdict(cand["label"], verdict.data, verdict.score)
+        stage = verdict.data.get("disclosure_stage")
+        if verdict.score < 0.5 or stage in ("historical", "not_applicable"):
+            log.info("watch: %s changed but no longer looks relevant", cand["domain"])
+            continue
+        merged = cand.get("alerted_at") is None and verdict.score >= ALERT_MIN_SCORE
+        for kind, detail in events:
+            detail["score_before"] = cand.get("llm_score")
+            if store.add_watch_event(cand["label"], kind, detail):
+                new_events += 1
+                log.info("watch: %s %s", kind, cand["domain"])
+                if merged:  # the regular, richer alert covers it
+                    store.mark_watch_alerted(cand["label"], kind)
+    return new_events
 
 
 def correlate(store: Store, min_score: float = 0.5, delay: float = 6.0) -> int:

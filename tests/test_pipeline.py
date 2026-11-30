@@ -121,3 +121,63 @@ def test_cert_for_unwatched_label_is_recorded_without_event(tmp_path):
     pipeline.ingest(store, [ev("acmebleed.com")])
     assert store.get("acmebleed")["first_cert_at"] is not None
     assert store.pending_watch_events() == []
+
+
+def _watched(store, label, enrichment, score=0.8, alerted=True):
+    pipeline.ingest(store, [ev(f"{label}.com", source="smet", seen=datetime.now(UTC))])
+    store.set_enrichment(label, enrichment)
+    store.set_verdict(label, {"disclosure_stage": "upcoming", "product": "Acme"}, score)
+    if alerted:
+        store.mark_alerted(label)
+
+
+LIVE = {"resolves": True, "http_status": 200, "title": "AcmeBleed (CVE-2026-11111)",
+        "text_snippet": "advisory " * 60, "words": 300, "text_hash": "b", "cve_ids": ["CVE-2026-11111"]}
+PARKED = {"resolves": True, "http_status": 200, "title": "acmebleed.com", "text_snippet": "This domain is for sale"}
+
+
+def test_recheck_raises_site_live_and_cve_once(tmp_path, monkeypatch, capsys):
+    store = Store(tmp_path / "p.db")
+    _watched(store, "acmebleed", PARKED)
+    monkeypatch.setattr(pipeline, "_enrich_one", lambda domain, client: dict(LIVE))
+    monkeypatch.setattr(
+        "radar.classify.classify",
+        lambda cand, client: Verdict(data={"disclosure_stage": "upcoming", "product": "Acme"}, score=0.93),
+    )
+    assert pipeline.recheck_watchlist(store, client=SimpleNamespace()) == 2
+    assert pipeline.send_alerts(store) == 2
+    out = capsys.readouterr().out
+    assert "artık içerik sunuyor (önce: parked)" in out and "skor 0.80 → 0.93" in out
+    assert "CVE-2026-11111" in out
+    assert pipeline.recheck_watchlist(store, client=SimpleNamespace()) == 0  # same page next day
+
+
+def test_recheck_drops_event_when_claude_says_irrelevant(tmp_path, monkeypatch):
+    store = Store(tmp_path / "p.db")
+    _watched(store, "acmebleed", PARKED)
+    monkeypatch.setattr(pipeline, "_enrich_one", lambda domain, client: dict(LIVE))
+    monkeypatch.setattr(
+        "radar.classify.classify",
+        lambda cand, client: Verdict(data={"disclosure_stage": "not_applicable"}, score=0.1),
+    )
+    assert pipeline.recheck_watchlist(store, client=SimpleNamespace()) == 0
+    assert store.pending_watch_events() == []
+
+
+def test_recheck_ignores_cve_already_in_title(tmp_path, monkeypatch):
+    store = Store(tmp_path / "p.db")
+    old = {k: v for k, v in LIVE.items() if k not in ("words", "text_hash", "cve_ids")}
+    _watched(store, "nfs2shell", old)
+    monkeypatch.setattr(pipeline, "_enrich_one", lambda domain, client: dict(LIVE))
+    monkeypatch.setattr("radar.classify.classify", lambda *a: (_ for _ in ()).throw(AssertionError))
+    assert pipeline.recheck_watchlist(store, client=SimpleNamespace()) == 0
+
+
+def test_recheck_merges_into_first_alert_when_never_alerted(tmp_path, monkeypatch):
+    store = Store(tmp_path / "p.db")
+    _watched(store, "acmebleed", PARKED, score=0.6, alerted=False)
+    monkeypatch.setattr(pipeline, "_enrich_one", lambda domain, client: dict(LIVE))
+    monkeypatch.setattr("radar.classify.classify",
+                        lambda cand, client: Verdict(data={"disclosure_stage": "upcoming"}, score=0.9))
+    assert pipeline.recheck_watchlist(store, client=SimpleNamespace()) == 2
+    assert pipeline.send_alerts(store) == 1  # one regular alert, watch events folded in

@@ -40,18 +40,50 @@ def format_alert(c: dict) -> str:
     return "\n".join(lines)
 
 
+def format_watch_alert(e: dict) -> str:
+    """Text for a watch event: a flagged site woke up."""
+    d = e["detail"]
+    domain = f"`{e['domain']}`"
+    if e["kind"] == "first_cert":
+        head = (
+            f"*Site uyanıyor:* {domain} için ilk TLS sertifikası görüldü "
+            f"(`{d.get('name')}`, {d.get('log') or 'CT'}, {(d.get('seen_at') or '')[:16]} UTC)"
+        )
+    elif e["kind"] == "site_live":
+        head = f"*Site uyanıyor:* {domain} artık içerik sunuyor (önce: {d.get('before', 'boş')})"
+        if d.get("title"):
+            head += f". Başlık: «{d['title']}»"
+    elif e["kind"] == "cve_on_page":
+        head = f"*CVE göründü:* {domain} sayfasında {', '.join(d.get('cve_ids', []))}"
+    else:
+        head = f"*İzleme olayı ({e['kind']}):* {domain}"
+    lines = [head]
+    score = f"skor {e['llm_score']:.2f}" if e.get("llm_score") is not None else ""
+    if d.get("score_before") is not None and e.get("llm_score") is not None:
+        score = f"skor {d['score_before']:.2f} → {e['llm_score']:.2f}"
+    lines.append(f"İlk görülme: {e['first_seen'][:10]} ({e['source']}) · {score}".rstrip(" ·"))
+    product = (e.get("verdict") or {}).get("product")
+    if product:
+        lines.append(f"Olası ürün: {product}")
+    if e["source"] in ATTRIBUTION:
+        lines.append(ATTRIBUTION[e["source"]])
+    return "\n".join(lines)
+
+
 def send(c: dict, webhook_url: str | None = None, client: httpx.Client | None = None) -> None:
-    text = format_alert(c)
+    send_text(format_alert(c), f"vuln-domain-radar: {c['domain']}", webhook_url, client)
+
+
+def send_text(
+    text: str, subject: str, webhook_url: str | None = None, client: httpx.Client | None = None
+) -> None:
+    """Deliver one alert text: stdout always, SNS and Slack when configured."""
     print(text, end="\n\n")
     topic = os.environ.get("RADAR_SNS_TOPIC_ARN")
     if topic:
         import boto3
 
-        boto3.client("sns").publish(
-            TopicArn=topic,
-            Subject=f"vuln-domain-radar: {c['domain']}"[:100],
-            Message=text,
-        )
+        boto3.client("sns").publish(TopicArn=topic, Subject=subject[:100], Message=text)
     webhook_url = webhook_url or os.environ.get("SLACK_WEBHOOK_URL")
     if not webhook_url:
         return
