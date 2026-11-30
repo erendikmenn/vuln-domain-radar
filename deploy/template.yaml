@@ -24,6 +24,14 @@ Parameters:
     Type: String
     Default: ""
     Description: Optional e-mail address subscribed to alerts
+  ContactEmail:
+    Type: String
+    Default: ""
+    Description: Optional contact address added to the User-Agent (some CT logs, e.g. Geomys, rate-limit anonymous monitors)
+  TiledOperators:
+    Type: String
+    Default: "Let's Encrypt"
+    Description: Comma separated tiled CT log operators to read (names-tile operators are cheap; Google/IPng/TrustAsia serve only large data tiles)
   DailyHourUtc:
     Type: Number
     Default: 6
@@ -148,6 +156,9 @@ Resources:
           RADAR_SNS_TOPIC_ARN: !Ref AlertTopic
           RADAR_DAILY_HOUR: !Ref DailyHourUtc
           RADAR_ALERT_MIN_SCORE: "0.7"
+          RADAR_CONTACT_EMAIL: !Ref ContactEmail
+          RADAR_TILED_OPERATORS: !Ref TiledOperators
+          RADAR_TILED_BUDGET: "240"
 
   FunctionAsyncConfig:
     Type: AWS::Lambda::EventInvokeConfig
