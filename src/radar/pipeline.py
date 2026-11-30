@@ -9,6 +9,7 @@ import threading
 import time
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from datetime import date
 
 import httpx
@@ -35,12 +36,56 @@ def http_client(timeout: float = 15.0, **kw) -> httpx.Client:
     return httpx.Client(timeout=timeout, headers={"User-Agent": user_agent()}, **kw)
 
 
-def ingest(store: Store, events: Iterable[DomainEvent]) -> tuple[int, int]:
-    """Pre-filter events and store new candidates. Returns (seen, added)."""
+@dataclass
+class IngestCache:
+    """Label sets loaded once per batch of events instead of per name."""
+
+    known: set[str]
+    watched: set[str]
+    certified: set[str]
+
+    @classmethod
+    def load(cls, store: Store) -> IngestCache:
+        return cls(store.all_labels(), store.watched_labels(), store.labels_with_cert())
+
+
+def _note_cert(store: Store, cache: IngestCache, label: str, event: DomainEvent) -> None:
+    """First TLS certificate for a known label; a watch event if it is watched."""
+    if label in cache.certified:
+        return
+    cache.certified.add(label)
+    if store.note_cert(label, event.seen_at) and label in cache.watched:
+        store.add_watch_event(label, "first_cert", {
+            "name": event.domain,
+            "log": (event.extra or {}).get("log"),
+            "seen_at": event.seen_at.isoformat(),
+        })
+        log.info("watch: first certificate for %s (%s)", label, event.domain)
+
+
+def ingest(
+    store: Store, events: Iterable[DomainEvent], cache: IngestCache | None = None
+) -> tuple[int, int]:
+    """Pre-filter events and store new candidates. Returns (seen, added).
+
+    Names of already known labels are not re-added; when they come from CT
+    they record the label's first certificate, which for a watched label
+    means its site is about to go live. New CT names pass the stricter
+    vocabulary gate, other sources the broad filter.
+    """
+    cache = cache or IngestCache.load(store)
     seen = added = 0
     for event in events:
         seen += 1
-        cand = filters.is_candidate(event.domain)
+        if not filters.PREFILTER.search(event.domain):
+            continue
+        is_ct = event.source == "ct"
+        label = filters.brand_label(event.domain)
+        if label in cache.known:
+            if is_ct:
+                _note_cert(store, cache, label, event)
+            continue
+        cand = (filters.is_candidate_ct if is_ct else filters.is_candidate)(event.domain)
         if cand is None:
             continue
         if store.add_candidate(
@@ -54,6 +99,9 @@ def ingest(store: Store, events: Iterable[DomainEvent]) -> tuple[int, int]:
         ):
             added += 1
             log.info("candidate %s (%s)", cand.domain, ",".join(cand.reasons))
+        cache.known.add(cand.label)
+        if is_ct:
+            cache.certified.add(cand.label)
     return seen, added
 
 
@@ -140,6 +188,7 @@ def ingest_tiled_ct(
             threading.Thread(target=worker, args=(lg,), daemon=True).start()
         running = len(logs)
         per_log: dict[str, int] = {}
+        cache = IngestCache.load(store)
         while running:
             lg, done, events, exc = results.get()
             if isinstance(exc, StopIteration):
@@ -148,7 +197,7 @@ def ingest_tiled_ct(
             if exc is not None:
                 log.warning("skip tiled log %s: %s", lg.description, exc)
                 continue
-            seen, added = ingest(store, events)
+            seen, added = ingest(store, events, cache)
             store.set_ct_last_index(lg.url, done)
             prev = start[lg.url]
             per_log[lg.description] = done - (prev if prev is not None else done)

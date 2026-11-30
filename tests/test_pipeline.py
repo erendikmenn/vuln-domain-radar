@@ -7,22 +7,22 @@ from radar.sources import DomainEvent
 from radar.store import Store
 
 
-def ev(domain):
-    return DomainEvent(domain=domain, source="ct", seen_at=datetime(2026, 11, 1, tzinfo=UTC))
+def ev(domain, source="ct", seen=datetime(2026, 11, 1, tzinfo=UTC)):
+    return DomainEvent(domain=domain, source=source, seen_at=seen, extra={"log": "Test Log"})
 
 
 def test_ingest_keeps_only_new_candidates(tmp_path):
     store = Store(tmp_path / "p.db")
     seen, added = pipeline.ingest(
-        store, [ev("example.com"), ev("foo2shell.com"), ev("www.foo2shell.com"), ev("barbleed.io")]
+        store, [ev("example.com"), ev("foo2shell.com"), ev("www.foo2shell.com"), ev("redisbleed.io")]
     )
     assert (seen, added) == (4, 2)
-    assert {c["label"] for c in store.all()} == {"foo2shell", "barbleed"}
+    assert {c["label"] for c in store.all()} == {"foo2shell", "redisbleed"}
 
 
 def test_classify_then_alert(tmp_path, monkeypatch, capsys):
     store = Store(tmp_path / "p.db")
-    pipeline.ingest(store, [ev("foo2shell.com"), ev("barbleed.io")])
+    pipeline.ingest(store, [ev("foo2shell.com"), ev("redisbleed.io")])
 
     def fake_classify(cand, client):
         high = cand["label"] == "foo2shell"
@@ -37,16 +37,16 @@ def test_classify_then_alert(tmp_path, monkeypatch, capsys):
 
 def test_classify_failure_leaves_candidate_for_next_run(tmp_path, monkeypatch):
     store = Store(tmp_path / "p.db")
-    pipeline.ingest(store, [ev("foo2shell.com"), ev("barbleed.io")])
+    pipeline.ingest(store, [ev("foo2shell.com"), ev("redisbleed.io")])
 
     def flaky(cand, client):
-        if cand["label"] == "barbleed":
+        if cand["label"] == "redisbleed":
             raise RuntimeError("upstream 529")
         return Verdict(data={"likely_disclosure": True}, score=0.9)
 
     monkeypatch.setattr("radar.classify.classify", flaky)
     assert pipeline.classify_pending(store, client=SimpleNamespace()) == 1
-    assert [c["label"] for c in store.unclassified()] == ["barbleed"]
+    assert [c["label"] for c in store.unclassified()] == ["redisbleed"]
 
 
 def test_correlate_fills_cvss_once_nvd_scores_it(tmp_path, monkeypatch):
@@ -91,3 +91,33 @@ def test_user_agent_includes_contact(monkeypatch):
     assert pipeline.user_agent().endswith("; ops@example.org)")
     monkeypatch.delenv("RADAR_CONTACT_EMAIL")
     assert "@" not in pipeline.user_agent()
+
+
+def test_ingest_uses_ct_gate_only_for_ct_names(tmp_path):
+    store = Store(tmp_path / "p.db")
+    pipeline.ingest(store, [ev("treescape.com"), ev("gasleak.org", source="smet")])
+    assert {c["label"] for c in store.all()} == {"gasleak"}
+
+
+def test_ct_sighting_of_watched_label_raises_first_cert_once(tmp_path):
+    store = Store(tmp_path / "p.db")
+    recent = datetime.now(UTC)
+    pipeline.ingest(store, [ev("acmebleed.com", source="smet", seen=recent)])  # not in vocab
+    store.set_verdict("acmebleed", {"disclosure_stage": "upcoming"}, 0.8)
+
+    pipeline.ingest(store, [ev("www.acmebleed.com", seen=recent), ev("acmebleed.com", seen=recent)])
+    pipeline.ingest(store, [ev("mail.acmebleed.com", seen=recent)])
+
+    events = store.pending_watch_events()
+    assert [(e["label"], e["kind"], e["detail"]["name"], e["detail"]["log"]) for e in events] == [
+        ("acmebleed", "first_cert", "www.acmebleed.com", "Test Log")
+    ]
+    assert store.get("acmebleed")["first_cert_at"] is not None
+
+
+def test_cert_for_unwatched_label_is_recorded_without_event(tmp_path):
+    store = Store(tmp_path / "p.db")
+    pipeline.ingest(store, [ev("acmebleed.com", source="smet")])
+    pipeline.ingest(store, [ev("acmebleed.com")])
+    assert store.get("acmebleed")["first_cert_at"] is not None
+    assert store.pending_watch_events() == []

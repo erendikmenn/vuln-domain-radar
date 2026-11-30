@@ -134,7 +134,8 @@ class Store:
 
     def unclassified(self, limit: int = 100) -> list[dict]:
         rows = self.conn.execute(
-            "SELECT * FROM candidates WHERE verdict IS NULL ORDER BY first_seen LIMIT ?", (limit,)
+            "SELECT * FROM candidates WHERE verdict IS NULL "
+            "ORDER BY prefilter DESC, first_seen LIMIT ?", (limit,)
         ).fetchall()
         return [_row(r) for r in rows]
 
@@ -193,6 +194,9 @@ class Store:
                 f"SELECT label FROM candidates WHERE {self._WATCHED}", self._watch_args(now)
             )
         }
+
+    def all_labels(self) -> set[str]:
+        return {r["label"] for r in self.conn.execute("SELECT label FROM candidates")}
 
     def labels_with_cert(self) -> set[str]:
         return {
