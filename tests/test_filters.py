@@ -87,3 +87,54 @@ def test_prefilter_skips_ordinary_names():
 
     assert not PREFILTER.search("example.com")
     assert not PREFILTER.search("mail.google.com")
+
+
+NOISE_FROM_LETS_ENCRYPT = (
+    "aetherstorm barrierbreak browserbreak chorus-escape coldpoison datastorm daybreak "
+    "elsenioreslaverdadlavidaynosequemaslolrandoom flathammer fontsmash gasleak glide-shock "
+    "lilyolsenofleak linebreak loansandstorm medescape monroeshock neurobreak newsbreak "
+    "newyearbreak soapplotleak tectostorm theblackstorm theperfectstorm treescape voidravenstorm wordhammer"
+).split()
+
+
+@pytest.mark.parametrize("label", NOISE_FROM_LETS_ENCRYPT)
+def test_ct_gate_drops_observed_noise(label):
+    from radar.filters import is_candidate_ct
+
+    assert is_candidate(f"{label}.com")  # the broad filter still takes them (NRD)
+    assert is_candidate_ct(f"{label}.com") is None
+
+
+@pytest.mark.parametrize(
+    "label",
+    ["heartbleed", "shellshock", "citrixbleed", "zenbleed", "rowhammer", "cloudbleed", "react2shell",
+     "ssh2root", "nginx2shell", "sap-to-rce", "iisbleed", "codesysbleed", "nfsleak", "kubeescape",
+     "dockerescape", "dnspoison", "clickjacking", "wifibreak", "tlsbreak", "redis2bleed", "cve-2026-12345",
+     "pwnrootleak"],
+)
+def test_ct_gate_keeps_real_and_plausible_names(label):
+    from radar.filters import is_candidate_ct
+
+    assert is_candidate_ct(f"{label}.com"), label
+
+
+def test_ct_gate_is_subset_of_broad_filter():
+    import random
+
+    from radar.filters import X2_TARGETS, X_SUFFIXES, is_candidate_ct
+
+    rng = random.Random(3)
+    pieces = [*X2_TARGETS, *X_SUFFIXES, "nginx", "tree", "2", "cve", "2026", "pwn", "root", "-"]
+    for _ in range(5000):
+        name = "".join(rng.choices(pieces, k=rng.randint(1, 4))) + ".io"
+        if is_candidate_ct(name):
+            assert is_candidate(name), name
+
+
+def test_ct_vocabulary_is_clean():
+    import re
+
+    from radar.ct_vocab import CT_PRODUCT_VOCAB
+
+    assert len(CT_PRODUCT_VOCAB) == len(set(CT_PRODUCT_VOCAB))
+    assert all(re.fullmatch(r"[a-z0-9]+", v) for v in CT_PRODUCT_VOCAB)
