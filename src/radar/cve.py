@@ -54,6 +54,7 @@ def page_cve_ids(candidate: dict) -> list[str]:
     page = candidate.get("enrichment") or {}
     text = " ".join(filter(None, [page.get("title"), page.get("text_snippet")]))
     ids = [f"CVE-{y}-{n}" for y, n in CVE_RE.findall(text)]
+    ids += [i.upper() for i in page.get("cve_ids") or []]  # from the whole page body
     return list(dict.fromkeys(ids))
 
 
