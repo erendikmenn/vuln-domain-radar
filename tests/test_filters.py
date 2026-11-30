@@ -93,7 +93,8 @@ NOISE_FROM_LETS_ENCRYPT = (
     "aetherstorm barrierbreak browserbreak chorus-escape coldpoison datastorm daybreak "
     "elsenioreslaverdadlavidaynosequemaslolrandoom flathammer fontsmash gasleak glide-shock "
     "lilyolsenofleak linebreak loansandstorm medescape monroeshock neurobreak newsbreak "
-    "newyearbreak soapplotleak tectostorm theblackstorm theperfectstorm treescape voidravenstorm wordhammer"
+    "newyearbreak soapplotleak tectostorm theblackstorm theperfectstorm treescape voidravenstorm wordhammer "
+    "albertoroot borntoown notariacatorce properties2own rentingtoown"
 ).split()
 
 
@@ -110,7 +111,7 @@ def test_ct_gate_drops_observed_noise(label):
     ["heartbleed", "shellshock", "citrixbleed", "zenbleed", "rowhammer", "cloudbleed", "react2shell",
      "ssh2root", "nginx2shell", "sap-to-rce", "iisbleed", "codesysbleed", "nfsleak", "kubeescape",
      "dockerescape", "dnspoison", "clickjacking", "wifibreak", "tlsbreak", "redis2bleed", "cve-2026-12345",
-     "pwnrootleak"],
+     "pwnrootleak", "nfs2shell", "codesys2shell", "nginx-to-root", "sap2own", "log4shell"],
 )
 def test_ct_gate_keeps_real_and_plausible_names(label):
     from radar.filters import is_candidate_ct

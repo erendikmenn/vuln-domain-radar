@@ -36,13 +36,14 @@ CVE_PREFIX = r"cve-?(?:19|20)[0-9]{2}"
 # "citrixbleed2": an optional digit for sequels.
 X_SUFFIX_RE = re.compile(r"^(?P<product>[a-z0-9]{3,})-?(?:" + "|".join(X_SUFFIXES) + r")\d?$")
 
+X2_RE = re.compile(
+    r"^(?P<product>[a-z0-9]{2,})-?(?P<conn>2|4|to)-?(?P<target>" + "|".join(X2_TARGETS) + r")$"
+)
+
 # Strong signals: classic branded-vulnerability naming patterns.
 STRONG_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    (
-        "x2shell",
-        # 2/to/4: "react2shell", "nginx-to-root", "log4shell", "spring4shell"
-        re.compile(r"^(?P<product>[a-z0-9]{2,})-?(?:2|4|to)-?(?:" + "|".join(X2_TARGETS) + r")$"),
-    ),
+    # 2/to/4: "react2shell", "nginx-to-root", "log4shell", "spring4shell"
+    ("x2shell", X2_RE),
     ("x-suffix", X_SUFFIX_RE),
     ("cve-id", re.compile(r"cve-?(?P<year>(?:19|20)\d{2})-?(?P<num>\d{4,7})")),
 ]
@@ -170,7 +171,9 @@ def is_candidate_ct(domain: str, threshold: float = REPORT_THRESHOLD) -> Candida
 
     x2shell and cve-id matches pass as usual. An x-suffix match alone only
     counts when its product part is a known product or technology, unless
-    the name also carries two weak tokens. Always a subset of is_candidate().
+    the name also carries two weak tokens; the same holds for x2shell names
+    using the 'to' connector or the 'own' target. Always a subset of
+    is_candidate().
     """
     from radar.ct_vocab import CT_BENIGN_LABELS
 
@@ -178,9 +181,16 @@ def is_candidate_ct(domain: str, threshold: float = REPORT_THRESHOLD) -> Candida
     if cand is None or cand.label in CT_BENIGN_LABELS:
         return None
     strong = [r for r in cand.reasons if r.startswith("pattern:")]
+    weak = sum(r.startswith("token:") for r in cand.reasons)
+    product = None
     if strong == ["pattern:x-suffix"]:
         product = X_SUFFIX_RE.search(cand.label).group("product")
-        weak = sum(r.startswith("token:") for r in cand.reasons)
-        if not _product_known(product) and weak < 2:
-            return None
+    elif strong == ["pattern:x2shell"]:
+        # "renting-to-own", "alberto-root": only "<x>2<target>" stays open;
+        # the 'to' connector and the 'own' target need a known product.
+        m = X2_RE.search(cand.label)
+        if m.group("conn") == "to" or m.group("target") == "own":
+            product = m.group("product")
+    if product is not None and not _product_known(product) and weak < 2:
+        return None
     return cand
