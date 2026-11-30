@@ -11,6 +11,7 @@ Only classic RFC 6962 logs (``/ct/v1/get-entries``) are supported here; tiled
 from __future__ import annotations
 
 import base64
+import logging
 import struct
 import time
 from collections.abc import Iterator
@@ -132,6 +133,14 @@ def poll_log(
     deadline = time.monotonic() + time_budget if time_budget else None
     size = tree_size(client, log)
     start = (last_index + 1) if last_index is not None else max(0, size - backfill)
+    if size - start > 2 * max_entries:
+        # Busy classic logs grow ~900k entries/hour, far more than one run
+        # reads. Reading stale entries forever would make the radar later
+        # and later, so jump to the head and accept the gap.
+        logging.getLogger("radar").warning(
+            "%s: %d entries behind, skipping ahead", log.description, size - start
+        )
+        start = size - max_entries
     stop = min(size - 1, start + max_entries - 1)
     while start <= stop:
         if deadline is not None and time.monotonic() > deadline:

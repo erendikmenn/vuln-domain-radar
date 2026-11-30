@@ -97,3 +97,19 @@ def test_poll_log_stops_at_time_budget(monkeypatch):
         results = list(poll_log(client, log, last_index=-1, batch=10, time_budget=30))
     assert route.call_count == 1
     assert [i for i, _ in results] == list(range(10))
+
+
+@respx.mock
+def test_poll_log_skips_ahead_when_far_behind():
+    log = CTLog("busy", "https://ct.example/log/")
+    der = make_cert(["a.example"])
+    respx.get("https://ct.example/log/ct/v1/get-sth").mock(
+        return_value=httpx.Response(200, json={"tree_size": 100_000})
+    )
+    route = respx.get("https://ct.example/log/ct/v1/get-entries").mock(
+        return_value=httpx.Response(200, json={"entries": [{"leaf_input": x509_leaf(der, 0), "extra_data": ""}]})
+    )
+    with httpx.Client() as client:
+        first = next(poll_log(client, log, last_index=10, max_entries=1000))
+    assert route.calls[0].request.url.params["start"] == "99000"
+    assert first[0] == 99000
