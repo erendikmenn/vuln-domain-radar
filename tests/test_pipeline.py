@@ -102,7 +102,7 @@ def test_ingest_uses_ct_gate_only_for_ct_names(tmp_path):
 def test_ct_sighting_of_watched_label_raises_first_cert_once(tmp_path):
     store = Store(tmp_path / "p.db")
     recent = datetime.now(UTC)
-    pipeline.ingest(store, [ev("acmebleed.com", source="smet", seen=recent)])  # not in vocab
+    pipeline.ingest(store, [ev("acmebleed.com", source="smet", seen=recent)])
     store.set_verdict("acmebleed", {"disclosure_stage": "upcoming"}, 0.8)
 
     pipeline.ingest(store, [ev("www.acmebleed.com", seen=recent), ev("acmebleed.com", seen=recent)])
@@ -248,3 +248,23 @@ def test_refused_reclassify_does_not_drop_candidate(tmp_path, monkeypatch):
                         lambda cand, client: Verdict(data={"refused": True}, score=0.0, refused=True))
     assert pipeline.recheck_watchlist(store, client=SimpleNamespace()) == 2
     assert "acmebleed" in store.watched_labels()
+
+
+def test_ct_sighting_before_domain_list_sets_first_cert(tmp_path, capsys):
+    store = Store(tmp_path / "p.db")
+    cert_time = datetime(2026, 11, 29, 9, 30, tzinfo=UTC)
+    pipeline.ingest(store, [ev("www.zorbableed.com", seen=cert_time)])  # fails CT gate
+    assert store.all() == []
+    pipeline.ingest(store, [ev("zorbableed.com", source="smet", seen=datetime(2026, 11, 29, tzinfo=UTC))])
+    assert store.get("zorbableed")["first_cert_at"] == cert_time.isoformat()
+    store.set_verdict("zorbableed", {}, 0.9)
+    pipeline.send_alerts(store)
+    assert "İlk TLS sertifikası: 2026-11-29 09:30 UTC" in capsys.readouterr().out
+
+
+def test_ct_seen_is_pruned(tmp_path):
+    store = Store(tmp_path / "p.db")
+    store.note_ct_seen("old", "old.com", datetime(2026, 11, 1, tzinfo=UTC), None)
+    store.note_ct_seen("new", "new.com", datetime(2026, 11, 29, tzinfo=UTC), None)
+    assert store.prune_ct_seen(7, now=datetime(2026, 11, 30, tzinfo=UTC)) == 1
+    assert store.ct_seen_labels() == {"new"}

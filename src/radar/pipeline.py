@@ -43,10 +43,13 @@ class IngestCache:
     known: set[str]
     watched: set[str]
     certified: set[str]
+    ct_seen: set[str]
 
     @classmethod
     def load(cls, store: Store) -> IngestCache:
-        return cls(store.all_labels(), store.watched_labels(), store.labels_with_cert())
+        return cls(
+            store.all_labels(), store.watched_labels(), store.labels_with_cert(), store.ct_seen_labels()
+        )
 
 
 def _note_cert(store: Store, cache: IngestCache, label: str, event: DomainEvent) -> None:
@@ -87,6 +90,11 @@ def ingest(
             continue
         cand = (filters.is_candidate_ct if is_ct else filters.is_candidate)(event.domain)
         if cand is None:
+            if is_ct and label not in cache.ct_seen and filters.is_candidate(event.domain):
+                # Not worth a candidate from CT, but if a domain list brings
+                # it tomorrow we will know when it got its certificate.
+                cache.ct_seen.add(label)
+                store.note_ct_seen(label, event.domain, event.seen_at, (event.extra or {}).get("log"))
             continue
         if store.add_candidate(
             label=cand.label,
@@ -197,6 +205,7 @@ def ingest_tiled_ct(
             threading.Thread(target=worker, args=(lg,), daemon=True).start()
         running = len(logs)
         per_log: dict[str, int] = {}
+        store.prune_ct_seen()
         cache = IngestCache.load(store)
         while running:
             try:

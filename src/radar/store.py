@@ -28,6 +28,14 @@ CREATE TABLE IF NOT EXISTS ct_state (
     log_url    TEXT PRIMARY KEY,
     last_index INTEGER NOT NULL
 );
+-- Names seen in CT that pass the broad filter but not the CT gate. If the
+-- label later arrives from a domain list, its certificate date is known.
+CREATE TABLE IF NOT EXISTS ct_seen (
+    label   TEXT PRIMARY KEY,
+    domain  TEXT NOT NULL,
+    seen_at TEXT NOT NULL,
+    log     TEXT
+);
 CREATE TABLE IF NOT EXISTS watch_events (
     label       TEXT NOT NULL,
     kind        TEXT NOT NULL,   -- first_cert | site_live | cve_on_page
@@ -97,12 +105,34 @@ class Store:
             (label, domain, product_hint, source, seen_at.isoformat(), prefilter, json.dumps(reasons)),
         )
         self.conn.commit()
-        if cur.rowcount == 1 and source == "ct":
-            self.conn.execute(
-                "UPDATE candidates SET first_cert_at = ? WHERE label = ?", (seen_at.isoformat(), label)
-            )
-            self.conn.commit()
+        if cur.rowcount == 1:
+            if source == "ct":
+                cert_at = seen_at.isoformat()
+            else:
+                row = self.conn.execute("SELECT seen_at FROM ct_seen WHERE label = ?", (label,)).fetchone()
+                cert_at = row["seen_at"] if row else None
+            if cert_at:
+                self.conn.execute(
+                    "UPDATE candidates SET first_cert_at = ? WHERE label = ?", (cert_at, label)
+                )
+                self.conn.commit()
         return cur.rowcount == 1
+
+    def note_ct_seen(self, label: str, domain: str, seen_at: datetime, log: str | None) -> None:
+        self.conn.execute(
+            "INSERT OR IGNORE INTO ct_seen (label, domain, seen_at, log) VALUES (?, ?, ?, ?)",
+            (label, domain, seen_at.isoformat(), log),
+        )
+        self.conn.commit()
+
+    def ct_seen_labels(self) -> set[str]:
+        return {r["label"] for r in self.conn.execute("SELECT label FROM ct_seen")}
+
+    def prune_ct_seen(self, days: int = 7, now: datetime | None = None) -> int:
+        cutoff = ((now or datetime.now(UTC)) - timedelta(days=days)).isoformat()
+        cur = self.conn.execute("DELETE FROM ct_seen WHERE seen_at < ?", (cutoff,))
+        self.conn.commit()
+        return cur.rowcount
 
     def set_enrichment(self, label: str, enrichment: dict) -> None:
         self.conn.execute(

@@ -19,6 +19,8 @@ def format_alert(c: dict) -> str:
         f"*Olası açık duyurusu:* `{c['domain']}` (skor {c.get('llm_score') or c['prefilter']:.2f})",
         f"Kaynak: {c['source']} · ilk görülme: {c['first_seen'][:10]}",
     ]
+    if c.get("first_cert_at"):
+        lines.append(f"İlk TLS sertifikası: {c['first_cert_at'][:16].replace('T', ' ')} UTC")
     product = verdict.get("product") or c.get("product_hint")
     if product:
         lines.append(f"Olası ürün: {product}")
@@ -46,7 +48,7 @@ def format_watch_alert(e: dict) -> str:
     domain = f"`{e['domain']}`"
     if e["kind"] == "first_cert":
         head = (
-            f"*Site uyanıyor:* {domain} için ilk TLS sertifikası görüldü "
+            f"*Site uyanıyor:* {domain} için radarın gördüğü ilk TLS sertifikası "
             f"(`{d.get('name')}`, {d.get('log') or 'CT'}, {(d.get('seen_at') or '')[:16]} UTC)"
         )
     elif e["kind"] == "site_live":
