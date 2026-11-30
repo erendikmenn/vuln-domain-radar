@@ -212,10 +212,21 @@ def test_falls_back_to_data_tiles_when_names_are_missing():
 
 
 @respx.mock
-def test_missing_tile_stops_and_keeps_progress():
-    mock_log(256 * 4, {"names/000": names_tile(0, 256), "names/001": names_tile(256, 256)})
+def test_unreadable_tiles_fall_back_to_data_or_are_skipped():
+    data = b"".join(
+        x509_tile_leaf(make_cert(["redis2shell.io"] if i == 3 else [f"s{i}.example"]), 1_796_000_000_000)
+        for i in range(256)
+    )
+    mock_log(256 * 4, {
+        "names/000": names_tile(0, 256),
+        "names/001": b"{not json",            # bad names tile -> data tile
+        "data/001": data,
+        "names/002": names_tile(512, 200),    # short tile: warn, keep going
+        # tile 3 missing in both forms -> skipped, not stuck
+    })
     out = run(-1)
-    assert out[-1][0] == 511
+    assert out[-1][0] == 256 * 4 - 1
+    assert [e.domain for _, evs in out for e in evs] == ["redis2shell.io"]
 
 
 @respx.mock

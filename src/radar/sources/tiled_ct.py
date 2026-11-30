@@ -195,7 +195,7 @@ def leaf_names(buf: bytes, start: int, end: int) -> set[str]:
 
     try:
         return cert_domains(x509.load_der_x509_certificate(buf[start:end]))
-    except ValueError:
+    except Exception:  # odd certificates (duplicate extensions, bad encodings)
         return set()
 
 
@@ -315,8 +315,9 @@ def poll_tiled_log(
     PREFILTER become events, so millions of entries cost a few thousand
     objects. Full tiles are read in ordered parallel batches; the partial tile
     at the head is read only when there was no full tile to read, as the spec
-    recommends. Stops quietly at ``deadline`` (time.monotonic()) or when a
-    tile is missing; raises RateLimited on HTTP 429.
+    recommends. Stops quietly at ``deadline`` (time.monotonic()); raises
+    RateLimited on HTTP 429 and httpx errors on network failures, leaving the
+    last yielded index as the resume point.
     """
     size = tree_size(client, log_)
     if last_index is None:
@@ -334,10 +335,34 @@ def poll_tiled_log(
     last_tile = min(full_end, first + max_tiles)
 
     kind = "names"
+    prefetched: dict[int, bytes | None] = {}
     if first < full_end:
-        probe = fetch_tile(client, log_, "names", first)
-        if probe is None:
+        prefetched[first] = fetch_tile(client, log_, "names", first)
+        if prefetched[first] is None:
             kind = "data"
+            prefetched.clear()
+
+    def tile_events(n: int, body: bytes | None, skip: int) -> list[DomainEvent]:
+        """Events of one full tile. A missing or unparsable names tile falls
+        back to the data tile; a tile that cannot be read either way is
+        skipped with a warning, so one bad tile can never stall the log."""
+        if body is not None:
+            try:
+                count, evs = _events(log_, kind, body, skip)
+                if count != TILE_WIDTH:
+                    log.warning("%s: tile %d has %d entries", log_.description, n, count)
+                return evs
+            except ValueError as exc:  # also json.JSONDecodeError
+                log.warning("%s: bad %s tile %d: %s", log_.description, kind, n, exc)
+        if kind == "names":
+            data = fetch_tile(client, log_, "data", n)
+            if data is not None:
+                try:
+                    return _events(log_, "data", data, skip)[1]
+                except ValueError as exc:
+                    log.warning("%s: bad data tile %d: %s", log_.description, n, exc)
+        log.warning("%s: skipping unreadable tile %d", log_.description, n)
+        return []
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         tile = first
@@ -345,21 +370,15 @@ def poll_tiled_log(
             if deadline is not None and time.monotonic() > deadline:
                 return
             tiles = range(tile, min(last_tile, tile + batch))
-            bodies = list(pool.map(lambda n: fetch_tile(client, log_, kind, n), tiles))
+            bodies = list(pool.map(
+                lambda n: prefetched.pop(n) if n in prefetched else fetch_tile(client, log_, kind, n),
+                tiles,
+            ))
             events: list[DomainEvent] = []
-            done = None
             for n, body in zip(tiles, bodies):
-                if body is None:
-                    break
-                skip = next_index - n * TILE_WIDTH if n == first else 0
-                count, evs = _events(log_, kind, body, max(skip, 0))
-                events += evs
-                done = n * TILE_WIDTH + count - 1
-            if done is None:
-                return
-            yield done, events
-            if done != (tiles[-1] + 1) * TILE_WIDTH - 1:
-                return  # a tile was missing; resume from here next run
+                skip = max(next_index - n * TILE_WIDTH, 0) if n == first else 0
+                events += tile_events(n, body, skip)
+            yield (tiles[-1] + 1) * TILE_WIDTH - 1, events
             tile = tiles[-1] + 1
 
     width = size % TILE_WIDTH
