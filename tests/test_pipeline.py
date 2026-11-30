@@ -181,3 +181,24 @@ def test_recheck_merges_into_first_alert_when_never_alerted(tmp_path, monkeypatc
                         lambda cand, client: Verdict(data={"disclosure_stage": "upcoming"}, score=0.9))
     assert pipeline.recheck_watchlist(store, client=SimpleNamespace()) == 2
     assert pipeline.send_alerts(store) == 1  # one regular alert, watch events folded in
+
+
+def test_classify_stops_waiting_at_deadline(tmp_path, monkeypatch):
+    import threading
+
+    store = Store(tmp_path / "p.db")
+    pipeline.ingest(store, [ev("foo2shell.com"), ev("redisbleed.io")])
+    release = threading.Event()
+
+    def slow(cand, client):
+        if cand["label"] == "redisbleed":
+            release.wait(5)
+        return Verdict(data={}, score=0.9)
+
+    monkeypatch.setattr("radar.classify.classify", slow)
+    import time as _t
+
+    done = pipeline.classify_pending(store, client=SimpleNamespace(), deadline=_t.monotonic() + 0.5)
+    release.set()
+    assert done == 1
+    assert [c["label"] for c in store.unclassified()] == ["redisbleed"]

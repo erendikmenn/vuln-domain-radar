@@ -73,3 +73,21 @@ def test_handler_skips_steps_when_lambda_time_runs_out(tmp_path, monkeypatch):
     assert result["skipped"] == ["ct"]
     assert result["alerts"] == 0
     assert "state/radar.db" in s3.objects
+
+
+def test_failing_step_does_not_stop_the_others(tmp_path, monkeypatch):
+    s3 = FakeS3()
+    monkeypatch.setattr(aws_lambda, "DB_PATH", str(tmp_path / "radar.db"))
+    monkeypatch.setattr(aws_lambda.boto3, "client", lambda name: s3)
+    monkeypatch.setenv("RADAR_BUCKET", "b")
+    monkeypatch.delenv("RADAR_OPENROUTER_PARAM", raising=False)
+
+    def boom(*a, **k):
+        raise RuntimeError("gstatic 503")
+
+    monkeypatch.setattr(pipeline, "ingest_tiled_ct", boom)
+    monkeypatch.setattr(pipeline, "ingest_ct", lambda *a, **k: (5, 0))
+    result = aws_lambda.handler({"steps": ["tiled", "ct", "alert"]})
+    assert result["errors"] == ["tiled: RuntimeError: gstatic 503"]
+    assert result["ct"] == (5, 0) and result["alerts"] == 0
+    assert "state/radar.db" in s3.objects

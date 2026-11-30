@@ -83,46 +83,50 @@ def handler(event: dict | None, context: object = None) -> dict:
         time.monotonic() + remaining_ms() / 1000 - SAFETY_MARGIN if remaining_ms else None
     )
 
-    def time_left(step: str) -> bool:
-        if deadline is not None and time.monotonic() > deadline:
+    result: dict = {"steps": steps}
+
+    def run(step: str, result_key: str, fn, gated: bool = True) -> None:
+        """Run one step; an error is recorded and the next step still runs."""
+        if step not in steps:
+            return
+        if gated and deadline is not None and time.monotonic() > deadline:
             result.setdefault("skipped", []).append(step)
             log.warning("skipping %s: out of time", step)
-            return False
-        return True
+            return
+        try:
+            result[result_key] = fn()
+        except Exception as exc:
+            log.exception("step %s failed", step)
+            result.setdefault("errors", []).append(f"{step}: {type(exc).__name__}: {exc}")
 
-    result: dict = {"steps": steps}
+    def nrd_day() -> date:
+        if event.get("nrd_date"):
+            return date.fromisoformat(event["nrd_date"])
+        return (datetime.now(UTC) - timedelta(days=1)).date()
+
     try:
-        if "ct" in steps and time_left("ct"):
-            result["ct"] = pipeline.ingest_ct(
-                store, event.get("max_logs"), int(event.get("max_entries", 5000))
-            )
-        if "tiled" in steps and time_left("tiled"):
-            result["tiled"] = pipeline.ingest_tiled_ct(
-                store,
-                budget=float(os.environ.get("RADAR_TILED_BUDGET", pipeline.TILED_BUDGET)),
-                deadline=deadline,
-            )
-        if "nrd" in steps and time_left("nrd"):
-            day = (
-                date.fromisoformat(event["nrd_date"])
-                if event.get("nrd_date")
-                else (datetime.now(UTC) - timedelta(days=1)).date()
-            )
-            result["nrd"] = pipeline.ingest_nrd(store, day)
-        if "enrich" in steps and time_left("enrich"):
-            result["enriched"] = pipeline.enrich_pending(
-                store, limit=int(os.environ.get("RADAR_ENRICH_LIMIT", "150"))
-            )
-        if "classify" in steps and time_left("classify"):
-            result["classified"] = pipeline.classify_pending(
-                store, limit=int(os.environ.get("RADAR_CLASSIFY_LIMIT", "100"))
-            )
-        if "watch" in steps and time_left("watch"):
-            result["watch_events"] = pipeline.recheck_watchlist(store)
-        if "alert" in steps:  # cheap; always flush pending alerts
-            result["alerts"] = pipeline.send_alerts(store, min_score)
-        if "correlate" in steps and time_left("correlate"):
-            result["cve_matched"] = pipeline.correlate(store)
+        # Tiled logs first: they carry most certificates.
+        run("tiled", "tiled", lambda: pipeline.ingest_tiled_ct(
+            store,
+            budget=float(os.environ.get("RADAR_TILED_BUDGET", pipeline.TILED_BUDGET)),
+            deadline=deadline,
+        ))
+        run("ct", "ct", lambda: pipeline.ingest_ct(
+            store, event.get("max_logs"), int(event.get("max_entries", 5000)), deadline=deadline
+        ))
+        run("nrd", "nrd", lambda: pipeline.ingest_nrd(store, nrd_day()))
+        run("enrich", "enriched", lambda: pipeline.enrich_pending(
+            store, limit=int(os.environ.get("RADAR_ENRICH_LIMIT", "150")), deadline=deadline
+        ))
+        run("classify", "classified", lambda: pipeline.classify_pending(
+            store, limit=int(os.environ.get("RADAR_CLASSIFY_LIMIT", "100")), deadline=deadline
+        ))
+        run("watch", "watch_events", lambda: pipeline.recheck_watchlist(
+            store, min_score=min_score, deadline=deadline
+        ))
+        # Cheap; always flush pending alerts.
+        run("alert", "alerts", lambda: pipeline.send_alerts(store, min_score), gated=False)
+        run("correlate", "cve_matched", lambda: pipeline.correlate(store, deadline=deadline))
     finally:
         # Persist whatever progress was made, even if a step failed.
         store.close()

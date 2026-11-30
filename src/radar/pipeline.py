@@ -113,25 +113,33 @@ def ingest_ct(
     max_logs: int | None = None,
     max_entries: int = 5000,
     log_budget: float | None = CT_LOG_BUDGET,
+    deadline: float | None = None,
 ) -> tuple[int, int]:
     total_seen = total_added = 0
     with http_client() as client:
         logs = ct.usable_logs(client)[:max_logs] if max_logs else ct.usable_logs(client)
         for log_ in logs:
+            budget = log_budget
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 5:
+                    log.warning("CT: out of time, %s and later logs wait", log_.description)
+                    break
+                budget = min(budget or left, left)
             last = store.ct_last_index(log_.url)
             newest = last
 
             def events():
                 nonlocal newest
                 for index, event in ct.poll_log(
-                    client, log_, last, max_entries=max_entries, time_budget=log_budget
+                    client, log_, last, max_entries=max_entries, time_budget=budget
                 ):
                     newest = index if newest is None else max(newest, index)
                     yield event
 
             try:
                 seen, added = ingest(store, events())
-            except httpx.HTTPError as exc:
+            except (httpx.HTTPError, ValueError) as exc:
                 log.warning("skip CT log %s: %s", log_.description, exc)
                 continue
             finally:
@@ -155,7 +163,7 @@ def ingest_tiled_ct(
     store: Store,
     operators: Iterable[str] | None = None,
     budget: float = TILED_BUDGET,
-    workers: int = 16,
+    workers: int = 8,
     deadline: float | None = None,
 ) -> tuple[int, int]:
     """Read all tiled logs in parallel (one thread each) until ``budget`` runs out.
@@ -168,7 +176,8 @@ def ingest_tiled_ct(
     if deadline is not None:
         stop_at = min(stop_at, deadline)
     total_seen = total_added = 0
-    with http_client(timeout=20.0, limits=httpx.Limits(max_connections=200)) as client:
+    limits = httpx.Limits(max_connections=100, max_keepalive_connections=100)
+    with http_client(timeout=20.0, limits=limits) as client:
         logs = tiled_ct.usable_tiled_logs(client, operators or tiled_operators())
         start = {lg.url: store.ct_last_index(lg.url) for lg in logs}
         results: queue.Queue = queue.Queue()
@@ -190,7 +199,14 @@ def ingest_tiled_ct(
         per_log: dict[str, int] = {}
         cache = IngestCache.load(store)
         while running:
-            lg, done, events, exc = results.get()
+            try:
+                # A batch already in flight may finish after stop_at; give it
+                # a little grace, then abandon stragglers. Worker threads never
+                # touch the database, so leaving them is safe.
+                lg, done, events, exc = results.get(timeout=max(1.0, stop_at + 30 - time.monotonic()))
+            except queue.Empty:
+                log.warning("tiled CT: %d log(s) still busy at the deadline, moving on", running)
+                break
             if isinstance(exc, StopIteration):
                 running -= 1
                 continue
@@ -248,41 +264,51 @@ def _enrich_one(domain: str, client: httpx.Client) -> dict:
         return {"resolves": False, "addresses": [], "error": f"{type(exc).__name__}: {exc}"}
 
 
-def enrich_pending(store: Store, limit: int = 100, workers: int = WORKERS) -> int:
+def _drain(pool: ThreadPoolExecutor, futures: dict, deadline: float | None):
+    """Yield (item, future) as futures complete; stop waiting at ``deadline``."""
+    timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
+    try:
+        for fut in as_completed(futures, timeout=timeout):
+            yield futures[fut], fut
+    except TimeoutError:
+        log.warning("out of time, %d task(s) left for the next run", sum(not f.done() for f in futures))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def enrich_pending(
+    store: Store, limit: int = 100, workers: int = WORKERS, deadline: float | None = None
+) -> int:
     todo = [c for c in store.unclassified(limit) if c.get("enrichment") is None]
     done = 0
-    with (
-        httpx.Client(timeout=8.0, follow_redirects=True, headers={"User-Agent": user_agent()}) as c,
-        ThreadPoolExecutor(max_workers=workers) as pool,
-    ):
+    with httpx.Client(timeout=8.0, follow_redirects=True, headers={"User-Agent": user_agent()}) as c:
+        pool = ThreadPoolExecutor(max_workers=workers)
         futures = {pool.submit(_enrich_one, cand["domain"], c): cand for cand in todo}
-        for fut in as_completed(futures):
-            store.set_enrichment(futures[fut]["label"], fut.result())
+        for cand, fut in _drain(pool, futures, deadline):
+            store.set_enrichment(cand["label"], fut.result())
             done += 1
     return done
 
 
-def classify_pending(store: Store, limit: int = 50, client=None, workers: int = WORKERS) -> int:
+def classify_pending(
+    store: Store, limit: int = 50, client=None, workers: int = WORKERS, deadline: float | None = None
+) -> int:
     from radar import classify as classify_mod
 
     client = client or classify_mod.make_client()
     done = 0
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {
-            pool.submit(classify_mod.classify, cand, client): cand
-            for cand in store.unclassified(limit)
-        }
-        for fut in as_completed(futures):
-            cand = futures[fut]
-            try:
-                verdict = fut.result()
-            except Exception as exc:  # leave it unclassified; the next run retries
-                log.warning("classify failed for %s: %s", cand["domain"], exc)
-                continue
-            store.set_verdict(cand["label"], verdict.data, verdict.score)
-            done += 1
-            if verdict.refused:
-                log.warning("classifier refused %s (%s)", cand["domain"], verdict.data.get("category"))
+    pool = ThreadPoolExecutor(max_workers=workers)
+    futures = {pool.submit(classify_mod.classify, cand, client): cand for cand in store.unclassified(limit)}
+    for cand, fut in _drain(pool, futures, deadline):
+        try:
+            verdict = fut.result()
+        except Exception as exc:  # leave it unclassified; the next run retries
+            log.warning("classify failed for %s: %s", cand["domain"], exc)
+            continue
+        store.set_verdict(cand["label"], verdict.data, verdict.score)
+        done += 1
+        if verdict.refused:
+            log.warning("classifier refused %s (%s)", cand["domain"], verdict.data.get("category"))
     return done
 
 
@@ -313,7 +339,13 @@ def _watch_snapshot(e: dict) -> dict:
     }
 
 
-def recheck_watchlist(store: Store, client=None, workers: int = WORKERS) -> int:
+def recheck_watchlist(
+    store: Store,
+    client=None,
+    workers: int = WORKERS,
+    min_score: float = ALERT_MIN_SCORE,
+    deadline: float | None = None,
+) -> int:
     """Re-check watched sites; return the number of new watch events.
 
     A site going from dead/parked to live, or a CVE id appearing on it,
@@ -325,14 +357,16 @@ def recheck_watchlist(store: Store, client=None, workers: int = WORKERS) -> int:
     from radar import classify as classify_mod
 
     watched = store.watched()
-    with (
-        httpx.Client(timeout=8.0, follow_redirects=True, headers={"User-Agent": user_agent()}) as c,
-        ThreadPoolExecutor(max_workers=workers) as pool,
-    ):
-        fresh = list(pool.map(lambda cand: _enrich_one(cand["domain"], c), watched))
+    fresh: list[tuple[dict, dict]] = []
+    with httpx.Client(timeout=8.0, follow_redirects=True, headers={"User-Agent": user_agent()}) as c:
+        pool = ThreadPoolExecutor(max_workers=workers)
+        futures = {pool.submit(_enrich_one, cand["domain"], c): cand for cand in watched}
+        fresh = [(cand, fut.result()) for cand, fut in _drain(pool, futures, deadline)]
 
     new_events = 0
-    for cand, enrichment in zip(watched, fresh):
+    for cand, enrichment in fresh:
+        if deadline is not None and time.monotonic() > deadline:
+            break
         before = cand.get("watch_state") or _watch_snapshot(cand.get("enrichment") or {})
         after = _watch_snapshot(enrichment)
         store.set_watch_state(cand["label"], after)
@@ -352,7 +386,7 @@ def recheck_watchlist(store: Store, client=None, workers: int = WORKERS) -> int:
         if verdict.score < 0.5 or stage in ("historical", "not_applicable"):
             log.info("watch: %s changed but no longer looks relevant", cand["domain"])
             continue
-        merged = cand.get("alerted_at") is None and verdict.score >= ALERT_MIN_SCORE
+        merged = cand.get("alerted_at") is None and verdict.score >= min_score
         for kind, detail in events:
             detail["score_before"] = cand.get("llm_score")
             if store.add_watch_event(cand["label"], kind, detail):
@@ -363,7 +397,9 @@ def recheck_watchlist(store: Store, client=None, workers: int = WORKERS) -> int:
     return new_events
 
 
-def correlate(store: Store, min_score: float = 0.5, delay: float = 6.0) -> int:
+def correlate(
+    store: Store, min_score: float = 0.5, delay: float = 6.0, deadline: float | None = None
+) -> int:
     """Match flagged candidates to CVEs. ``delay`` respects NVD's public rate limit.
 
     Also re-checks earlier matches that NVD had not scored yet, so the CVSS
@@ -373,6 +409,8 @@ def correlate(store: Store, min_score: float = 0.5, delay: float = 6.0) -> int:
     calls = 0
     with http_client() as client:
         for cand in store.without_cve(min_score):
+            if deadline is not None and time.monotonic() > deadline:
+                return found
             if calls:
                 time.sleep(delay)
             calls += 1
@@ -390,6 +428,8 @@ def correlate(store: Store, min_score: float = 0.5, delay: float = 6.0) -> int:
                 )
                 found += 1
         for cand in store.missing_cvss():
+            if deadline is not None and time.monotonic() > deadline:
+                return found
             if calls:
                 time.sleep(delay)
             calls += 1

@@ -22,6 +22,7 @@ DEFAULT_MODELS = {
 }
 FALLBACK_MODEL = "anthropic.claude-opus-4-8"
 HISTORICAL_CAP = 0.4
+CLIENT_TIMEOUT = 60.0  # seconds; the SDK default (minutes) could outlive the Lambda
 
 
 def backend() -> str:
@@ -126,9 +127,11 @@ def make_client(region: str | None = None):
             base_url=OPENROUTER_BASE_URL,
             auth_token=os.environ["OPENROUTER_API_KEY"],
             api_key=None,
+            timeout=CLIENT_TIMEOUT,
         )
     return AnthropicBedrockMantle(
         aws_region=region or os.environ.get("AWS_REGION", "us-east-1"),
+        timeout=CLIENT_TIMEOUT,
         middleware=[BetaRefusalFallbackMiddleware([{"model": FALLBACK_MODEL}])],
     )
 
