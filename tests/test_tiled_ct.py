@@ -138,3 +138,119 @@ def test_names_tile_entries():
         (1, ["foo2shell.com", "www.foo2shell.com"]),
         (2, []),
     ]
+
+
+# --- polling ------------------------------------------------------------------
+
+import httpx  # noqa: E402
+import respx  # noqa: E402
+
+from radar.sources.tiled_ct import RateLimited, TiledLog, poll_tiled_log, usable_tiled_logs  # noqa: E402
+
+LOG = TiledLog("Test Log", "https://mon.example/2027h1/")
+
+
+def names_tile(first_index: int, count: int, hits: dict[int, str] | None = None) -> bytes:
+    hits = hits or {}
+    lines = [
+        json.dumps({"Timestamp": 1_796_000_000_000 + i, "DNS": [hits.get(i, f"site{i}.example")]})
+        for i in range(first_index, first_index + count)
+    ]
+    return "\n".join(lines).encode()
+
+
+def mock_log(size: int, tiles: dict[str, bytes | int]):
+    respx.get(LOG.url + "checkpoint").mock(
+        return_value=httpx.Response(200, text=f"mon.example/2027h1\n{size}\nAAAA\n\n— sig\n")
+    )
+    for path, body in tiles.items():
+        resp = httpx.Response(body) if isinstance(body, int) else httpx.Response(200, content=body)
+        respx.get(LOG.url + "tile/" + path).mock(return_value=resp)
+    respx.get(url__startswith=LOG.url + "tile/").mock(return_value=httpx.Response(404))
+
+
+def run(last_index, **kw):
+    with httpx.Client() as client:
+        return list(poll_tiled_log(client, LOG, last_index, workers=4, **kw))
+
+
+@respx.mock
+def test_first_run_starts_near_head_and_keeps_only_prefiltered_names():
+    mock_log(256 * 10 + 5, {
+        f"names/00{n}": names_tile(256 * n, 256, {256 * 8 + 3: "www.nfs2shell.com"}) for n in range(6, 10)
+    })
+    out = run(None, backfill_tiles=4)
+    assert out[-1][0] == 256 * 10 - 1
+    events = [e for _, evs in out for e in evs]
+    assert [e.domain for e in events] == ["www.nfs2shell.com"]
+    assert events[0].source == "ct" and events[0].extra["log"] == "Test Log"
+
+
+@respx.mock
+def test_resume_mid_tile_then_partial_tail():
+    mock_log(256 * 10 + 5, {
+        "names/009": names_tile(256 * 9, 256, {256 * 9 + 50: "old2shell.com", 256 * 9 + 150: "new2shell.com"}),
+        "names/010.p/5": names_tile(256 * 10, 5, {256 * 10 + 4: "tail2shell.com"}),
+    })
+    out = run(256 * 9 + 99)
+    assert [(done, [e.domain for e in evs]) for done, evs in out] == [(2559, ["new2shell.com"])]
+    out = run(2559)
+    assert [(done, [e.domain for e in evs]) for done, evs in out] == [(2564, ["tail2shell.com"])]
+    assert run(2564) == []
+
+
+@respx.mock
+def test_falls_back_to_data_tiles_when_names_are_missing():
+    data = b"".join(
+        x509_tile_leaf(make_cert(["redis2shell.io"] if i == 7 else [f"s{i}.example"]), 1_796_000_000_000)
+        for i in range(256)
+    )
+    mock_log(256 * 3, {"data/002": data})
+    out = run(256 * 2 - 1)
+    assert [e.domain for _, evs in out for e in evs] == ["redis2shell.io"]
+    assert out[-1][0] == 256 * 3 - 1
+
+
+@respx.mock
+def test_missing_tile_stops_and_keeps_progress():
+    mock_log(256 * 4, {"names/000": names_tile(0, 256), "names/001": names_tile(256, 256)})
+    out = run(-1)
+    assert out[-1][0] == 511
+
+
+@respx.mock
+def test_rate_limit_raises():
+    mock_log(256 * 4, {"names/000": 429})
+    with pytest.raises(RateLimited):
+        run(-1)
+
+
+@respx.mock
+def test_deadline_stops_before_reading():
+    mock_log(256 * 4, {f"names/00{n}": names_tile(256 * n, 256) for n in range(4)})
+    assert run(-1, deadline=0.0) == []
+
+
+@respx.mock
+def test_far_behind_skips_ahead():
+    mock_log(256 * 100, {f"names/0{n}": names_tile(256 * n, 256) for n in range(90, 100)})
+    out = run(-1, max_tiles=10)
+    assert out[-1][0] == 256 * 100 - 1
+
+
+@respx.mock
+def test_usable_tiled_logs_keeps_future_shards_and_drops_ended():
+    def shard(name, end):
+        return {"description": name, "monitoring_url": f"https://mon.example/{name}",
+                "state": {"usable": {}}, "temporal_interval": {"end_exclusive": end}}
+
+    respx.get("https://www.gstatic.com/ct/log_list/v3/log_list.json").mock(
+        return_value=httpx.Response(200, json={"operators": [
+            {"name": "Let's Encrypt", "tiled_logs": [
+                shard("2026h1", "2026-06-01T00:00:00Z"), shard("2027h1", "2027-06-01T00:00:00Z")]},
+            {"name": "Google", "tiled_logs": [shard("g2027h1", "2027-06-01T00:00:00Z")]},
+        ]})
+    )
+    with httpx.Client() as client:
+        logs = usable_tiled_logs(client, now=datetime(2026, 11, 30, tzinfo=UTC))
+    assert [(l.description, l.url) for l in logs] == [("2027h1", "https://mon.example/2027h1/")]

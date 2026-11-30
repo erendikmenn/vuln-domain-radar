@@ -16,9 +16,22 @@ https://github.com/FiloSottile/sunlight/blob/main/names-tiles.md
 from __future__ import annotations
 
 import json
+import logging
 import struct
-from collections.abc import Iterator
+import time
+from collections.abc import Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import UTC, datetime
 
+import httpx
+
+from radar.filters import PREFILTER
+from radar.sources import DomainEvent
+
+log = logging.getLogger("radar")
+
+LOG_LIST_URL = "https://www.gstatic.com/ct/log_list/v3/log_list.json"
 TILE_WIDTH = 256
 X509_ENTRY = 0
 PRECERT_ENTRY = 1
@@ -197,3 +210,164 @@ def names_tile_entries(body: bytes) -> Iterator[tuple[int, list[str]]]:
         if cn and "." in cn:
             names = [*names, cn]
         yield item.get("Timestamp", 0), [n.lower().lstrip("*.") for n in names]
+
+
+# --- network ---------------------------------------------------------------
+
+# Operators read by default. Let's Encrypt serves names tiles (~7 KB per 256
+# entries) and carries most certificates; Google/IPng/TrustAsia only serve
+# full data tiles (~400 KB each, gigabytes per hour), so they are opt-in.
+DEFAULT_OPERATORS = ("Let's Encrypt",)
+
+
+class RateLimited(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class TiledLog:
+    description: str
+    url: str  # monitoring prefix ending with "/"
+    end: datetime | None = None  # temporal interval end (certificate expiry)
+
+
+def _parse_time(value: str | None) -> datetime | None:
+    return datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
+
+
+def usable_tiled_logs(
+    client: httpx.Client,
+    operators: Iterable[str] = DEFAULT_OPERATORS,
+    now: datetime | None = None,
+) -> list[TiledLog]:
+    """Usable tiled logs of the given operators, minus shards that have ended.
+
+    A shard's interval is about certificate *expiry*, so future shards are
+    already busy (2027h1 receives today's certificates); keep them.
+    """
+    now = now or datetime.now(UTC)
+    wanted = {o.lower() for o in operators}
+    data = client.get(LOG_LIST_URL).raise_for_status().json()
+    logs = []
+    for operator in data.get("operators", []):
+        if operator.get("name", "").lower() not in wanted:
+            continue
+        for item in operator.get("tiled_logs", []):
+            if "usable" not in item.get("state", {}):
+                continue
+            end = _parse_time((item.get("temporal_interval") or {}).get("end_exclusive"))
+            if end is not None and end <= now:
+                continue
+            url = item["monitoring_url"]
+            url = url if url.endswith("/") else url + "/"
+            logs.append(TiledLog(item.get("description", url), url, end))
+    return logs
+
+
+def tree_size(client: httpx.Client, log_: TiledLog) -> int:
+    resp = client.get(log_.url + "checkpoint")
+    if resp.status_code == 429:
+        raise RateLimited(log_.description)
+    return parse_checkpoint(resp.raise_for_status().text)[1]
+
+
+def fetch_tile(
+    client: httpx.Client, log_: TiledLog, kind: str, n: int, width: int | None = None
+) -> bytes | None:
+    """Tile body, or None when the log does not have it (403/404)."""
+    resp = client.get(f"{log_.url}tile/{kind}/{tile_path(n, width)}")
+    if resp.status_code in (403, 404):
+        return None
+    if resp.status_code == 429:
+        raise RateLimited(log_.description)
+    return resp.raise_for_status().content
+
+
+def _events(log_: TiledLog, kind: str, body: bytes, skip: int) -> tuple[int, list[DomainEvent]]:
+    """(entries in tile, events for names passing PREFILTER) for one tile body."""
+    if kind == "names":
+        entries = list(names_tile_entries(body))
+    else:
+        entries = [(ts, sorted(leaf_names(body, a, b))) for ts, _, a, b in iter_leaves(body)]
+    events = []
+    for ts, names in entries[skip:]:
+        hits = [n for n in names if PREFILTER.search(n)]
+        if hits:
+            seen = datetime.fromtimestamp(ts / 1000, tz=UTC)
+            events += [DomainEvent(n, "ct", seen, {"log": log_.description}) for n in hits]
+    return len(entries), events
+
+
+def poll_tiled_log(
+    client: httpx.Client,
+    log_: TiledLog,
+    last_index: int | None,
+    *,
+    deadline: float | None = None,
+    workers: int = 16,
+    batch: int = 64,
+    backfill_tiles: int = 4,
+    max_tiles: int = 6000,
+) -> Iterator[tuple[int, list[DomainEvent]]]:
+    """Read a tiled log from ``last_index`` + 1, yielding (last_done_index, events).
+
+    Each yield is a checkpoint the caller should persist. Only names that pass
+    PREFILTER become events, so millions of entries cost a few thousand
+    objects. Full tiles are read in ordered parallel batches; the partial tile
+    at the head is read only when there was no full tile to read, as the spec
+    recommends. Stops quietly at ``deadline`` (time.monotonic()) or when a
+    tile is missing; raises RateLimited on HTTP 429.
+    """
+    size = tree_size(client, log_)
+    if last_index is None:
+        next_index = max(0, (size // TILE_WIDTH - backfill_tiles) * TILE_WIDTH)
+    else:
+        next_index = last_index + 1
+    if next_index >= size:
+        return
+    full_end = size // TILE_WIDTH  # first tile index that is not full yet
+    first = next_index // TILE_WIDTH
+    if full_end - first > 2 * max_tiles:
+        skipped = (full_end - max_tiles - first) * TILE_WIDTH
+        log.warning("%s: %d entries behind, skipping %d", log_.description, size - next_index, skipped)
+        first, next_index = full_end - max_tiles, (full_end - max_tiles) * TILE_WIDTH
+    last_tile = min(full_end, first + max_tiles)
+
+    kind = "names"
+    if first < full_end:
+        probe = fetch_tile(client, log_, "names", first)
+        if probe is None:
+            kind = "data"
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        tile = first
+        while tile < last_tile:
+            if deadline is not None and time.monotonic() > deadline:
+                return
+            tiles = range(tile, min(last_tile, tile + batch))
+            bodies = list(pool.map(lambda n: fetch_tile(client, log_, kind, n), tiles))
+            events: list[DomainEvent] = []
+            done = None
+            for n, body in zip(tiles, bodies):
+                if body is None:
+                    break
+                skip = next_index - n * TILE_WIDTH if n == first else 0
+                count, evs = _events(log_, kind, body, max(skip, 0))
+                events += evs
+                done = n * TILE_WIDTH + count - 1
+            if done is None:
+                return
+            yield done, events
+            if done != (tiles[-1] + 1) * TILE_WIDTH - 1:
+                return  # a tile was missing; resume from here next run
+            tile = tiles[-1] + 1
+
+    width = size % TILE_WIDTH
+    if first == full_end and width:
+        body = fetch_tile(client, log_, kind, full_end, width)
+        if body is None and kind == "names":
+            kind = "data"
+            body = fetch_tile(client, log_, kind, full_end, width)
+        if body is not None:
+            count, events = _events(log_, kind, body, next_index - full_end * TILE_WIDTH)
+            yield full_end * TILE_WIDTH + count - 1, events
