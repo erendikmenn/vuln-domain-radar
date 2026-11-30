@@ -59,3 +59,35 @@ def test_correlate_fills_cvss_once_nvd_scores_it(tmp_path, monkeypatch):
     monkeypatch.setattr("radar.cve.lookup", lambda client, cve_id: record)
     pipeline.correlate(store, delay=0)
     assert store.get("foo2shell")["cvss"] == 9.8
+
+
+def test_ingest_tiled_ct_saves_progress_per_log_and_survives_errors(tmp_path, monkeypatch):
+    from radar.sources import tiled_ct
+
+    store = Store(tmp_path / "p.db")
+    good = tiled_ct.TiledLog("Good", "https://good.example/")
+    bad = tiled_ct.TiledLog("Bad", "https://bad.example/")
+    store.set_ct_last_index(bad.url, 41)
+    monkeypatch.setattr(tiled_ct, "usable_tiled_logs", lambda client, ops: [good, bad])
+
+    def fake_poll(client, lg, last_index, **kw):
+        if lg is bad:
+            yield 99, [ev("bad2shell.com")]
+            raise tiled_ct.RateLimited("bad")
+        assert last_index is None
+        yield 255, [ev("www.good2shell.com"), ev("example2.com")]
+        yield 511, []
+
+    monkeypatch.setattr(tiled_ct, "poll_tiled_log", fake_poll)
+    seen, added = pipeline.ingest_tiled_ct(store, operators=["x"])
+    assert (seen, added) == (3, 2)
+    assert store.ct_last_index(good.url) == 511
+    assert store.ct_last_index(bad.url) == 99
+    assert {c["label"] for c in store.all()} == {"good2shell", "bad2shell"}
+
+
+def test_user_agent_includes_contact(monkeypatch):
+    monkeypatch.setenv("RADAR_CONTACT_EMAIL", "ops@example.org")
+    assert pipeline.user_agent().endswith("; ops@example.org)")
+    monkeypatch.delenv("RADAR_CONTACT_EMAIL")
+    assert "@" not in pipeline.user_agent()

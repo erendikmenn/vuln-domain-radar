@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import logging
+import os
+import queue
+import threading
 import time
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -13,14 +16,23 @@ import httpx
 from radar import cve, filters, notify
 from radar.enrich import USER_AGENT, enrich
 from radar.sources import DomainEvent
-from radar.sources import ct, nrd, smet
+from radar.sources import ct, nrd, smet, tiled_ct
 from radar.store import Store
 
 log = logging.getLogger("radar")
 
 
-def http_client() -> httpx.Client:
-    return httpx.Client(timeout=15.0, headers={"User-Agent": USER_AGENT})
+def user_agent() -> str:
+    """Our User-Agent, with a contact address when RADAR_CONTACT_EMAIL is set.
+
+    Some CT operators (Geomys) rate-limit monitors that give no contact.
+    """
+    contact = os.environ.get("RADAR_CONTACT_EMAIL")
+    return f"{USER_AGENT[:-1]}; {contact})" if contact else USER_AGENT
+
+
+def http_client(timeout: float = 15.0, **kw) -> httpx.Client:
+    return httpx.Client(timeout=timeout, headers={"User-Agent": user_agent()}, **kw)
 
 
 def ingest(store: Store, events: Iterable[DomainEvent]) -> tuple[int, int]:
@@ -83,6 +95,70 @@ def ingest_ct(
     return total_seen, total_added
 
 
+TILED_BUDGET = 240.0  # seconds for all tiled logs together in one run
+
+
+def tiled_operators() -> list[str]:
+    raw = os.environ.get("RADAR_TILED_OPERATORS")
+    return [o.strip() for o in raw.split(",") if o.strip()] if raw else list(tiled_ct.DEFAULT_OPERATORS)
+
+
+def ingest_tiled_ct(
+    store: Store,
+    operators: Iterable[str] | None = None,
+    budget: float = TILED_BUDGET,
+    workers: int = 16,
+    deadline: float | None = None,
+) -> tuple[int, int]:
+    """Read all tiled logs in parallel (one thread each) until ``budget`` runs out.
+
+    Logs run side by side so a busy shard cannot starve the others. The
+    threads only download and parse; every database write happens here, on
+    the calling thread, and the read position is saved after each batch.
+    """
+    stop_at = time.monotonic() + budget
+    if deadline is not None:
+        stop_at = min(stop_at, deadline)
+    total_seen = total_added = 0
+    with http_client(timeout=20.0, limits=httpx.Limits(max_connections=200)) as client:
+        logs = tiled_ct.usable_tiled_logs(client, operators or tiled_operators())
+        start = {lg.url: store.ct_last_index(lg.url) for lg in logs}
+        results: queue.Queue = queue.Queue()
+
+        def worker(lg: tiled_ct.TiledLog) -> None:
+            try:
+                for done, events in tiled_ct.poll_tiled_log(
+                    client, lg, start[lg.url], deadline=stop_at, workers=workers
+                ):
+                    results.put((lg, done, events, None))
+            except Exception as exc:  # reported and handled on the main thread
+                results.put((lg, None, None, exc))
+            finally:
+                results.put((lg, None, None, StopIteration()))
+
+        for lg in logs:
+            threading.Thread(target=worker, args=(lg,), daemon=True).start()
+        running = len(logs)
+        per_log: dict[str, int] = {}
+        while running:
+            lg, done, events, exc = results.get()
+            if isinstance(exc, StopIteration):
+                running -= 1
+                continue
+            if exc is not None:
+                log.warning("skip tiled log %s: %s", lg.description, exc)
+                continue
+            seen, added = ingest(store, events)
+            store.set_ct_last_index(lg.url, done)
+            prev = start[lg.url]
+            per_log[lg.description] = done - (prev if prev is not None else done)
+            total_seen += seen
+            total_added += added
+        for name, count in sorted(per_log.items()):
+            log.info("%s: %d entries", name, count)
+    return total_seen, total_added
+
+
 NRD_FEEDS = {
     "smet": smet.iter_day,
     "whoisds": nrd.fetch_day,
@@ -126,7 +202,7 @@ def enrich_pending(store: Store, limit: int = 100, workers: int = WORKERS) -> in
     todo = [c for c in store.unclassified(limit) if c.get("enrichment") is None]
     done = 0
     with (
-        httpx.Client(timeout=8.0, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as c,
+        httpx.Client(timeout=8.0, follow_redirects=True, headers={"User-Agent": user_agent()}) as c,
         ThreadPoolExecutor(max_workers=workers) as pool,
     ):
         futures = {pool.submit(_enrich_one, cand["domain"], c): cand for cand in todo}

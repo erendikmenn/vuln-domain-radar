@@ -55,3 +55,21 @@ def test_scheduled_steps_add_daily_work_once_a_day():
         "ct", "nrd", "enrich", "classify", "alert", "correlate",
     ]
     assert "nrd" not in aws_lambda.scheduled_steps(datetime(2026, 11, 27, 7, 0, tzinfo=UTC), 6)
+
+
+def test_handler_skips_steps_when_lambda_time_runs_out(tmp_path, monkeypatch):
+    s3 = FakeS3()
+    monkeypatch.setattr(aws_lambda, "DB_PATH", str(tmp_path / "radar.db"))
+    monkeypatch.setattr(aws_lambda.boto3, "client", lambda name: s3)
+    monkeypatch.setenv("RADAR_BUCKET", "b")
+    monkeypatch.delenv("RADAR_OPENROUTER_PARAM", raising=False)
+    monkeypatch.setattr(pipeline, "ingest_ct", lambda *a, **k: (_ for _ in ()).throw(AssertionError("ran")))
+
+    class Ctx:
+        def get_remaining_time_in_millis(self):
+            return 30_000  # less than the safety margin
+
+    result = aws_lambda.handler({"steps": ["ct", "alert"]}, Ctx())
+    assert result["skipped"] == ["ct"]
+    assert result["alerts"] == 0
+    assert "state/radar.db" in s3.objects
