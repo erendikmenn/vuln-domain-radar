@@ -6,7 +6,7 @@ reserved concurrency of 1, so only one invocation ever writes the file.
 
 Event shape (all keys optional)::
 
-    {"steps": ["ct", "tiled", "nrd", "enrich", "classify", "alert", "correlate"],
+    {"steps": ["ct", "tiled", "nrd", "enrich", "classify", "watch", "alert", "correlate"],
      "nrd_date": "2026-11-26", "max_logs": 10, "max_entries": 5000}
 
 The hourly schedule sends ``{"scheduled": true}``: every hour runs the
@@ -35,12 +35,12 @@ DB_PATH = "/tmp/radar.db"
 # Seconds kept free at the end of an invocation for closing SQLite and the
 # S3 upload: a hard Lambda timeout skips ``finally`` and loses the whole run.
 SAFETY_MARGIN = 75.0
-DEFAULT_STEPS = ["ct", "enrich", "classify", "alert"]
+DEFAULT_STEPS = ["ct", "tiled", "enrich", "classify", "alert"]
 
 
 def scheduled_steps(now: datetime, daily_hour: int) -> list[str]:
     if now.hour == daily_hour:
-        return ["ct", "nrd", "enrich", "classify", "alert", "correlate"]
+        return ["ct", "tiled", "nrd", "enrich", "classify", "watch", "alert", "correlate"]
     return list(DEFAULT_STEPS)
 
 
@@ -117,6 +117,8 @@ def handler(event: dict | None, context: object = None) -> dict:
             result["classified"] = pipeline.classify_pending(
                 store, limit=int(os.environ.get("RADAR_CLASSIFY_LIMIT", "100"))
             )
+        if "watch" in steps and time_left("watch"):
+            result["watch_events"] = pipeline.recheck_watchlist(store)
         if "alert" in steps:  # cheap; always flush pending alerts
             result["alerts"] = pipeline.send_alerts(store, min_score)
         if "correlate" in steps and time_left("correlate"):

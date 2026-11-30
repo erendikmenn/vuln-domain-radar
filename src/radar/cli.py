@@ -28,6 +28,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--max-logs", type=int, default=None)
     p.add_argument("--max-entries", type=int, default=5000, help="per log, per run")
 
+    p = sub.add_parser("ingest-tiled", help="read new entries from tiled (static-ct-api) CT logs")
+    p.add_argument("--operators", default=None, help="comma separated, default: Let's Encrypt")
+    p.add_argument("--budget", type=float, default=240.0, help="seconds for all logs together")
+
+    p = sub.add_parser("watch", help="re-check watched sites and record wake-up events")
+
     p = sub.add_parser("ingest-nrd", help="read a day of newly registered domains")
     p.add_argument("--date", type=date.fromisoformat, default=None, help="YYYY-MM-DD (default: yesterday)")
     p.add_argument("--feeds", default="smet,whoisds", help="comma separated: smet,whoisds")
@@ -44,7 +50,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("correlate", help="match flagged candidates with published CVEs (NVD)")
     p.add_argument("--min-score", type=float, default=0.5)
 
-    p = sub.add_parser("run", help="ingest-ct, enrich, classify, alert, correlate")
+    p = sub.add_parser("run", help="ingest-ct, ingest-tiled, enrich, classify, alert, correlate")
     p.add_argument("--max-logs", type=int, default=None)
     p.add_argument("--max-entries", type=int, default=5000)
     p.add_argument("--nrd", action="store_true", help="also ingest yesterday's NRD list")
@@ -70,6 +76,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.cmd == "ingest-ct":
             print("seen=%d added=%d" % pipeline.ingest_ct(store, args.max_logs, args.max_entries))
+        elif args.cmd == "ingest-tiled":
+            ops = args.operators.split(",") if args.operators else None
+            print("seen=%d added=%d" % pipeline.ingest_tiled_ct(store, ops, args.budget))
+        elif args.cmd == "watch":
+            print(f"watch_events={pipeline.recheck_watchlist(store)}")
         elif args.cmd == "ingest-nrd":
             print("seen=%d added=%d" % pipeline.ingest_nrd(
                 store, args.date or _yesterday(), args.feeds.split(",")
@@ -84,11 +95,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"matched={pipeline.correlate(store, args.min_score)}")
         elif args.cmd == "run":
             seen, added = pipeline.ingest_ct(store, args.max_logs, args.max_entries)
+            s1, a1 = pipeline.ingest_tiled_ct(store)
+            seen, added = seen + s1, added + a1
             if args.nrd:
                 s2, a2 = pipeline.ingest_nrd(store, _yesterday())
                 seen, added = seen + s2, added + a2
             enriched = pipeline.enrich_pending(store)
             classified = pipeline.classify_pending(store)
+            if args.nrd:
+                pipeline.recheck_watchlist(store)
             alerts = pipeline.send_alerts(store, args.min_score)
             matched = pipeline.correlate(store)
             print(

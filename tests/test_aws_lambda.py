@@ -52,7 +52,7 @@ def test_handler_persists_state_between_runs(tmp_path, monkeypatch):
 
 def test_scheduled_steps_add_daily_work_once_a_day():
     assert aws_lambda.scheduled_steps(datetime(2026, 11, 27, 6, 0, tzinfo=UTC), 6) == [
-        "ct", "nrd", "enrich", "classify", "alert", "correlate",
+        "ct", "tiled", "nrd", "enrich", "classify", "watch", "alert", "correlate",
     ]
     assert "nrd" not in aws_lambda.scheduled_steps(datetime(2026, 11, 27, 7, 0, tzinfo=UTC), 6)
 
