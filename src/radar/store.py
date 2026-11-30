@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 SCHEMA = """
@@ -28,7 +28,26 @@ CREATE TABLE IF NOT EXISTS ct_state (
     log_url    TEXT PRIMARY KEY,
     last_index INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS watch_events (
+    label       TEXT NOT NULL,
+    kind        TEXT NOT NULL,   -- first_cert | site_live | cve_on_page
+    detected_at TEXT NOT NULL,
+    detail      TEXT NOT NULL,   -- JSON
+    alerted_at  TEXT,
+    PRIMARY KEY (label, kind)
+);
 """
+
+# Columns added after the first release; added to older databases on open.
+MIGRATIONS = {
+    "first_cert_at": "TEXT",      # first TLS certificate seen in CT for the label
+    "watch_state": "TEXT",        # JSON: last front-page snapshot of a watched site
+    "watch_checked_at": "TEXT",
+}
+
+WATCH_DAYS = 60
+WATCH_MIN_SCORE = 0.5
+UNWATCHED_STAGES = ("historical", "not_applicable")
 
 
 def _now() -> str:
@@ -40,6 +59,19 @@ class Store:
         self.conn = sqlite3.connect(str(path))
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        have = {r["name"] for r in self.conn.execute("PRAGMA table_info(candidates)")}
+        for column, kind in MIGRATIONS.items():
+            if column not in have:
+                self.conn.execute(f"ALTER TABLE candidates ADD COLUMN {column} {kind}")
+                if column == "first_cert_at":
+                    # Candidates found in CT already had a certificate then.
+                    self.conn.execute(
+                        "UPDATE candidates SET first_cert_at = first_seen WHERE source = 'ct'"
+                    )
+        self.conn.commit()
 
     def close(self) -> None:
         self.conn.close()
@@ -65,6 +97,11 @@ class Store:
             (label, domain, product_hint, source, seen_at.isoformat(), prefilter, json.dumps(reasons)),
         )
         self.conn.commit()
+        if cur.rowcount == 1 and source == "ct":
+            self.conn.execute(
+                "UPDATE candidates SET first_cert_at = ? WHERE label = ?", (seen_at.isoformat(), label)
+            )
+            self.conn.commit()
         return cur.rowcount == 1
 
     def set_enrichment(self, label: str, enrichment: dict) -> None:
@@ -130,6 +167,85 @@ class Store:
         ).fetchall()
         return [_row(r) for r in rows]
 
+    # --- watchlist ----------------------------------------------------------
+
+    _WATCHED = (
+        "llm_score >= ? AND first_seen >= ? "
+        "AND COALESCE(json_extract(verdict, '$.disclosure_stage'), '') NOT IN (?, ?)"
+    )
+
+    def _watch_args(self, now: datetime | None) -> tuple:
+        since = (now or datetime.now(UTC)) - timedelta(days=WATCH_DAYS)
+        return (WATCH_MIN_SCORE, since.isoformat(), *UNWATCHED_STAGES)
+
+    def watched(self, now: datetime | None = None) -> list[dict]:
+        """Flagged, still-relevant candidates whose sites we keep checking."""
+        rows = self.conn.execute(
+            f"SELECT * FROM candidates WHERE {self._WATCHED} ORDER BY llm_score DESC",
+            self._watch_args(now),
+        ).fetchall()
+        return [_row(r) for r in rows]
+
+    def watched_labels(self, now: datetime | None = None) -> set[str]:
+        return {
+            r["label"]
+            for r in self.conn.execute(
+                f"SELECT label FROM candidates WHERE {self._WATCHED}", self._watch_args(now)
+            )
+        }
+
+    def labels_with_cert(self) -> set[str]:
+        return {
+            r["label"]
+            for r in self.conn.execute("SELECT label FROM candidates WHERE first_cert_at IS NOT NULL")
+        }
+
+    def note_cert(self, label: str, seen_at: datetime) -> bool:
+        """Record the first certificate for a known label. True if it is the first."""
+        cur = self.conn.execute(
+            "UPDATE candidates SET first_cert_at = ? WHERE label = ? AND first_cert_at IS NULL",
+            (seen_at.isoformat(), label),
+        )
+        self.conn.commit()
+        return cur.rowcount == 1
+
+    def set_watch_state(self, label: str, state: dict) -> None:
+        self.conn.execute(
+            "UPDATE candidates SET watch_state = ?, watch_checked_at = ? WHERE label = ?",
+            (json.dumps(state), _now(), label),
+        )
+        self.conn.commit()
+
+    def add_watch_event(self, label: str, kind: str, detail: dict) -> bool:
+        """Record a watch event once per (label, kind). True if it is new."""
+        cur = self.conn.execute(
+            "INSERT OR IGNORE INTO watch_events (label, kind, detected_at, detail) VALUES (?, ?, ?, ?)",
+            (label, kind, _now(), json.dumps(detail)),
+        )
+        self.conn.commit()
+        return cur.rowcount == 1
+
+    def pending_watch_events(self) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT e.label, e.kind, e.detected_at, e.detail, c.domain, c.llm_score, c.first_seen, "
+            "c.source, c.verdict, c.cve_id, c.cvss "
+            "FROM watch_events e JOIN candidates c USING (label) "
+            "WHERE e.alerted_at IS NULL ORDER BY e.detected_at"
+        ).fetchall()
+        out = []
+        for r in rows:
+            item = dict(r)
+            item["detail"] = json.loads(item["detail"])
+            item["verdict"] = json.loads(item["verdict"]) if item["verdict"] else {}
+            out.append(item)
+        return out
+
+    def mark_watch_alerted(self, label: str, kind: str) -> None:
+        self.conn.execute(
+            "UPDATE watch_events SET alerted_at = ? WHERE label = ? AND kind = ?", (_now(), label, kind)
+        )
+        self.conn.commit()
+
     # --- CT state ---------------------------------------------------------
 
     def ct_last_index(self, log_url: str) -> int | None:
@@ -149,7 +265,7 @@ class Store:
 
 def _row(row: sqlite3.Row) -> dict:
     data = dict(row)
-    for key in ("reasons", "enrichment", "verdict"):
+    for key in ("reasons", "enrichment", "verdict", "watch_state"):
         if data.get(key):
             data[key] = json.loads(data[key])
     return data
