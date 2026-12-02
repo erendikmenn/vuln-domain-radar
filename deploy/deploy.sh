@@ -2,7 +2,7 @@
 # Build the Lambda zip for arm64 / Python 3.12 and deploy the CloudFormation stack.
 #
 # Usage: AWS_PROFILE=<profile> deploy/deploy.sh [extra --parameter-overrides ...]
-# Example: AWS_PROFILE=tirtil deploy/deploy.sh AlertEmail=me@example.com
+# Example: AWS_PROFILE=my-profile deploy/deploy.sh AlertEmail=me@example.com
 set -euo pipefail
 
 STACK=${STACK:-vuln-domain-radar}
