@@ -372,7 +372,7 @@ def recheck_watchlist(
 
     A site going live for the first time, or a CVE id appearing on it,
     raises one event per kind. The candidate is then re-classified on the
-    new page; if Claude now finds it irrelevant the event is dropped, and if
+    new page; if the classifier now finds it irrelevant the event is dropped, and if
     the candidate never alerted but now scores high, the regular alert fires
     instead of a second message. A failed or refused re-classification
     keeps the old verdict and still reports the change. The first check of

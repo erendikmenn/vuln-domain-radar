@@ -1,6 +1,6 @@
-"""Claude classifier (Amazon Bedrock or OpenRouter) for pre-filtered candidates.
+"""Language model classifier (Amazon Bedrock or OpenRouter) for pre-filtered candidates.
 
-The keyword filter is noisy by design. Claude looks at the name, the matched
+The keyword filter is noisy by design. The model looks at the name, the matched
 rules and the passive enrichment, and decides whether the domain looks like a
 site prepared for a vulnerability disclosure. Output is constrained to a JSON
 schema so the pipeline never has to parse free text.

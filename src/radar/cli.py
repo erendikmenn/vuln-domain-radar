@@ -41,7 +41,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("enrich", help="DNS + front page snapshot for new candidates")
     p.add_argument("--limit", type=int, default=100)
 
-    p = sub.add_parser("classify", help="ask Claude on Bedrock about enriched candidates")
+    p = sub.add_parser("classify", help="classify enriched candidates using the configured backend")
     p.add_argument("--limit", type=int, default=50)
 
     p = sub.add_parser("alert", help="send alerts for high-scoring candidates")

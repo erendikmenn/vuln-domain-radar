@@ -3,7 +3,7 @@
 Erken uyarı aracı: büyük, "markalı" güvenlik açıkları (ör. `xyz2shell`, `xbleed`) duyurulmadan
 genellikle 2-3 hafta önce açıklama sitesi için domain alınır ve HTTPS sertifikası çıkarılır.
 Bu araç Certificate Transparency loglarını ve yeni kayıtlı domain listelerini izleyip bu adayları
-yakalar, Claude ile ayıklar, şüphelileri izleme listesine alıp "site uyanıyor" anlarını bildirir ve
+yakalar, bir dil modeliyle sınıflandırır, şüphelileri izleme listesine alıp "site uyanıyor" anlarını bildirir ve
 açık yayınlandığında gerçek CVE/CVSS ile eşleştirir.
 
 > Not: Bu bir tahmin aracıdır. Domain kaydı anında CVSS yoktur; skor, ismin ve sayfanın
@@ -13,7 +13,7 @@ açık yayınlandığında gerçek CVE/CVSS ile eşleştirir.
 
 ```
 CT logları ─┐
-            ├─► anahtar kelime filtresi ─► DNS + ön sayfa ─► Claude (Bedrock) ─► uyarı (stdout / Slack)
+            ├─► anahtar kelime filtresi ─► DNS + ön sayfa ─► sınıflandırıcı  ─► uyarı (stdout / Slack)
 NRD listesi ┘        (filters.py)            (enrich.py)      (classify.py)       (notify.py)
                                                                     │
                                      SQLite (store.py) ◄────────────┘
@@ -30,7 +30,7 @@ NRD listesi ┘        (filters.py)            (enrich.py)      (classify.py)   
 | `sources/nrd.py` | WhoisDS ücretsiz günlük yeni domain listesi (smet.cz'de olmayan .cn, .de, .ru gibi uzantıları tamamlar) |
 | `filters.py` | `x2shell`, `log4shell`, `xbleed`, `cve-YYYY-N` gibi kalıplar + zayıf kelimeler; hızlı ön eleme (`PREFILTER`) ve CT için sıkı kapı (`is_candidate_ct`) |
 | `enrich.py` | Pasif kontrol: DNS çözümü ve ön sayfanın başlığı/metni (tarama yok) |
-| `classify.py` | Claude Opus 5.5 (Bedrock), JSON şemalı karar: olasılık, ürün, açık türü, tahmini ciddiyet |
+| `classify.py` | Bedrock veya OpenRouter üzerinden olasılık, ürün, açık türü ve tahmini ciddiyeti JSON olarak döndürür |
 | `cve.py` | NVD API ile eşleştirme, CVSS ve öncü süre (lead time) |
 | `store.py` | SQLite: adaylar, kararlar, CT okuma konumu, izleme listesi olayları |
 
@@ -45,7 +45,7 @@ Her biri için en fazla bir kez şu olaylar bildirilir:
 | `site_live` | Boş/park edilmiş sayfa gerçek içerik sunmaya başladı (günlük kontrol) |
 | `cve_on_page` | Sayfada bir CVE numarası belirdi (günlük kontrol) |
 
-Sayfa değiştiğinde aday Claude'a yeniden sorulur; artık alakasız görünüyorsa olay bildirilmez.
+Sayfa değiştiğinde sınıflandırıcı adayı yeniden değerlendirir. Aday artık alakasız görünüyorsa olay bildirilmez.
 
 ## Kurulum
 
@@ -90,17 +90,17 @@ uv run radar list --min-score 0.5
 | Değişken | Açıklama |
 |---|---|
 | `RADAR_BACKEND` | `openrouter` veya `bedrock`. Boşsa `OPENROUTER_API_KEY` varsa OpenRouter, yoksa Bedrock |
-| `OPENROUTER_API_KEY` | OpenRouter anahtarı (Anthropic uyumlu Messages endpoint'i kullanılır) |
+| `OPENROUTER_API_KEY` | OpenRouter anahtarı |
 | `AWS_REGION` | Bedrock bölgesi (varsayılan `us-east-1`). AWS kimlik bilgileri standart zincirden okunur |
-| `RADAR_MODEL` | Model ID'si (varsayılan Bedrock'ta `anthropic.claude-opus-5-5`, OpenRouter'da `anthropic/claude-opus-5.5`) |
+| `RADAR_MODEL` | Seçilen sağlayıcıdaki model kimliği. Sağlayıcıya göre varsayılanlar [classify.py](src/radar/classify.py) içinde `DEFAULT_MODELS` altında tanımlıdır. |
 | `SLACK_WEBHOOK_URL` | Ayarlıysa uyarılar Slack'e de gider |
 | `NVD_API_KEY` | NVD API anahtarı (opsiyonel, rate limit'i yükseltir) |
 | `RADAR_TILED_OPERATORS` | Okunacak tiled log operatörleri, virgülle (varsayılan `Let's Encrypt`; `Geomys` için iletişim adresi gerekir) |
 | `RADAR_TILED_BUDGET` | Tiled logların çalıştırma başına toplam süresi, saniye (varsayılan 240) |
 | `RADAR_CONTACT_EMAIL` | User-Agent'a eklenen iletişim adresi (opsiyonel) |
 
-Bedrock'ta Claude reddederse (`stop_reason: refusal`) istek istemci tarafında Opus 4.8'e düşer;
-o da (ya da OpenRouter'da ilk model) reddederse aday "refused" olarak kaydedilir ve pipeline durmaz.
+Bedrock'ta model isteği reddederse (`stop_reason: refusal`) istemci yedek modeli dener.
+O da (ya da OpenRouter'da ilk model) reddederse aday "refused" olarak kaydedilir ve pipeline durmaz.
 
 ## Bilinen sınırlar / yapılacaklar
 
@@ -150,3 +150,7 @@ Yeni kayıtlı domain verisi şu kaynaklardan gelir:
   bu ürün NVD API'sini kullanır ancak NVD tarafından onaylanmış veya sertifikalandırılmış değildir.
 
 Bu kaynaklardan gelen her uyarı, ilgili kaynağın atfını mesajın sonunda taşır.
+
+## Katkılar
+
+Codex bu sürümde README ve komut satırı yardımını gözden geçirerek sınıflandırıcının hem Bedrock hem de OpenRouter ile kullanılabildiğini belgeledi.

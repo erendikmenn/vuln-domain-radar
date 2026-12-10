@@ -153,7 +153,7 @@ def test_recheck_raises_site_live_and_cve_once(tmp_path, monkeypatch, capsys):
     assert pipeline.recheck_watchlist(store, client=SimpleNamespace()) == 0  # same page next day
 
 
-def test_recheck_drops_event_when_claude_says_irrelevant(tmp_path, monkeypatch):
+def test_recheck_drops_event_when_classifier_says_irrelevant(tmp_path, monkeypatch):
     store = Store(tmp_path / "p.db")
     _watched(store, "acmebleed", PARKED)
     monkeypatch.setattr(pipeline, "_enrich_one", lambda domain, client: dict(LIVE))
