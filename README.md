@@ -15,7 +15,7 @@ The dates above use UTC. For daily feeds, midnight marks the feed date. It does 
 
 IIS2Bleed and NemesIIS were separate disclosures. The Microsoft result above applies only to IIS2Bleed. These examples come from earlier radar runs and do not measure the accuracy of the OpenAI classifier introduced in this revision.
 
-A separate hosted, registration-feed-only run for December 9, 2026 processed 696,322 domain names. It selected 15 candidates, classified all 15, and returned zero verified CVE matches. That run did not include certificate logs. Candidate counts measure review volume and cannot be used as counts of vulnerabilities found.
+A separate hosted, registration-feed-only run for December 9, 2026 processed 696,322 domain names. It selected 15 candidates, classified all 15, and returned zero verified CVE matches. After switching the hosted service to the direct OpenAI API, a replay of the December 8 feed processed 375,226 names and classified all 13 candidates with no errors. It returned zero verified matches. Neither daily-feed run included certificate logs. Candidate counts measure review volume and cannot be used as counts of vulnerabilities found.
 
 ## How a signal becomes a match
 
