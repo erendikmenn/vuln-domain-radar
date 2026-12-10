@@ -41,7 +41,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("enrich", help="DNS + front page snapshot for new candidates")
     p.add_argument("--limit", type=int, default=100)
 
-    p = sub.add_parser("classify", help="classify enriched candidates using the configured backend")
+    p = sub.add_parser("classify", help="classify enriched candidates using OpenAI")
     p.add_argument("--limit", type=int, default=50)
 
     p = sub.add_parser("alert", help="send alerts for high-scoring candidates")

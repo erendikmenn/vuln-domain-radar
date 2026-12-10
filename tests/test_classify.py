@@ -25,14 +25,12 @@ class FakeMessages:
 
 def fake_client(response):
     messages = FakeMessages(response)
-    return SimpleNamespace(beta=SimpleNamespace(messages=messages)), messages
+    return SimpleNamespace(responses=messages), messages
 
 
 def text_response(data):
     return SimpleNamespace(
-        stop_reason="end_turn",
-        stop_details=None,
-        content=[SimpleNamespace(type="text", text=json.dumps(data))],
+        status="completed", output=[], output_text=json.dumps(data),
     )
 
 
@@ -54,7 +52,7 @@ def test_classify_uses_schema_and_returns_score():
     assert verdict.data["product"] == "React Server Components"
     call = messages.calls[0]
     assert call["model"] == "test-model"
-    assert call["output_config"]["format"]["schema"] is VERDICT_SCHEMA
+    assert call["text"]["format"]["schema"] is VERDICT_SCHEMA
 
 
 def test_negative_verdict_is_capped():
@@ -64,12 +62,12 @@ def test_negative_verdict_is_capped():
 
 def test_refusal_is_recorded_not_raised():
     resp = SimpleNamespace(
-        stop_reason="refusal", stop_details=SimpleNamespace(category="cyber"), content=[]
+        status="completed", output=[SimpleNamespace(type="message", content=[SimpleNamespace(type="refusal")])]
     )
     client, _ = fake_client(resp)
     verdict = classify(CAND, client, model="m")
     assert verdict.refused is True
-    assert verdict.data == {"refused": True, "category": "cyber"}
+    assert verdict.data == {"refused": True}
 
 
 def test_prompt_wraps_candidate_as_data():
@@ -81,20 +79,22 @@ def test_prompt_wraps_candidate_as_data():
     assert "react2shell.com" in prompt
 
 
-def test_backend_selection(monkeypatch):
+def test_openai_configuration(monkeypatch):
     from radar import classify as c
-
-    monkeypatch.delenv("RADAR_BACKEND", raising=False)
     monkeypatch.delenv("RADAR_MODEL", raising=False)
-    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    assert c.backend() == "bedrock"
-    assert c.default_model() == "anthropic.claude-opus-5-5"
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test")
-    assert c.backend() == "openrouter"
-    assert c.default_model() == "anthropic/claude-opus-5.5"
-    assert type(c.make_client()).__name__ == "Anthropic"
-    monkeypatch.setenv("RADAR_BACKEND", "bedrock")
-    assert c.backend() == "bedrock"
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://example.invalid")
+    assert c.default_model() == "gpt-4o-mini"
+    assert str(c.make_client().base_url) == "https://api.openai.com/v1/"
+    monkeypatch.setenv("RADAR_MODEL", "other-model")
+    assert c.default_model() == "other-model"
+
+
+def test_incomplete_response_is_not_scored():
+    import pytest
+    client, _ = fake_client(SimpleNamespace(status="incomplete"))
+    with pytest.raises(ValueError, match="incomplete"):
+        classify(CAND, client)
 
 
 def test_historical_disclosure_is_capped():

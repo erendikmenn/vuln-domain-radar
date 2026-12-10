@@ -1,156 +1,110 @@
-# vuln-domain-radar
+# Vulnerability Domain Radar
 
-Erken uyarı aracı: büyük, "markalı" güvenlik açıkları (ör. `xyz2shell`, `xbleed`) duyurulmadan
-genellikle 2-3 hafta önce açıklama sitesi için domain alınır ve HTTPS sertifikası çıkarılır.
-Bu araç Certificate Transparency loglarını ve yeni kayıtlı domain listelerini izleyip bu adayları
-yakalar, bir dil modeliyle sınıflandırır, şüphelileri izleme listesine alıp "site uyanıyor" anlarını bildirir ve
-açık yayınlandığında gerçek CVE/CVSS ile eşleştirir.
+Researchers sometimes register a dedicated domain before publishing a vulnerability advisory. This project looks for those names in new domain registrations and public certificate logs. It records when each candidate first appeared, checks what the front page says, and watches for a later disclosure. A domain name alone cannot establish that a vulnerability exists, which versions are affected, or how severe it is.
 
-> Not: Bu bir tahmin aracıdır. Domain kaydı anında CVSS yoktur; skor, ismin ve sayfanın
-> görünümünden yapılan bir tahmindir. Mevcut zafiyet takibinin yerine değil, yanına konur.
+## Recorded results
 
-## Akış
+| Case | What the radar observed | What it establishes |
+| --- | --- | --- |
+| Microsoft IIS2Bleed | The radar recorded `iis2bleed.com` on November 26, 2026. Microsoft released its [HTTP.sys security update](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-145705) on December 8. | The domain signal preceded the patch by 12 calendar days. Its score was 0.60, below the 0.70 notification threshold. The database contains no sent alert or automatic CVE match for this row. The subsequent disclosure identified CVE-2026-145705. The early observation concerned the domain name. It did not establish the vulnerability or its CVE at the time. |
+| Linux NFS2ROOT | The page at `nfs2shell.com` named [CVE-2026-99362](https://nvd.nist.gov/vuln/detail/CVE-2026-99362). The radar matched that ID to NVD about 7.4 days after NVD publication. | A successful correlation after publication. It contributes no early-warning lead time. |
+| CODESYS PLC2Shell | The December 3 feed contained `plc2shell.com`. The saved page named [CVE-2026-127148](https://www.cve.org/CVERecord?id=CVE-2026-127148), which the radar stored. | A confirmed correlation about 2.6 days after NVD publication. The page covers several CVEs. This row counts only the one recorded match. |
+| vBulletin2Shell | The December 3 feed contained `vbulletin2shell.com`. Its page and the [CVE record](https://www.cve.org/CVERecord?id=CVE-2026-137330) identify CVE-2026-137330. | A confirmed correlation about 6 hours and 43 minutes after NVD publication. |
 
-```
-CT logları ─┐
-            ├─► anahtar kelime filtresi ─► DNS + ön sayfa ─► sınıflandırıcı  ─► uyarı (stdout / Slack)
-NRD listesi ┘        (filters.py)            (enrich.py)      (classify.py)       (notify.py)
-                                                                    │
-                                     SQLite (store.py) ◄────────────┘
-                                            │
-                                            └─► NVD eşleştirme (cve.py): gerçek CVSS + kaç gün önce yakalandı
-```
+The dates above use UTC. For daily feeds, midnight marks the feed date. It does not establish the time the scanner ran. The December 10 AWS SQLite snapshot contains three automatic CVE matches. IIS2Bleed is a fourth case linked retrospectively using the saved name and the published advisory.
 
-| Modül | Ne yapar |
-|---|---|
-| `sources/ct.py` | Google log listesindeki klasik RFC 6962 CT loglarının başını okur, sertifikalardaki domain'leri çıkarır |
-| `sources/tiled_ct.py` | Yeni tip "tiled" CT logları (C2SP static-ct-api). Varsayılan: Let's Encrypt, hafif "names tile" dosyalarıyla saatte ~2 milyon kayıt |
-| `ct_vocab.py` | CT'den gelen isimler için bilinen ürün/teknoloji listesi (gürültüyü eler) |
-| `sources/smet.py` | smet.cz ücretsiz yeni domain listesi (gün içinde birkaç kez güncellenir, ~1.500 uzantı) |
-| `sources/nrd.py` | WhoisDS ücretsiz günlük yeni domain listesi (smet.cz'de olmayan .cn, .de, .ru gibi uzantıları tamamlar) |
-| `filters.py` | `x2shell`, `log4shell`, `xbleed`, `cve-YYYY-N` gibi kalıplar + zayıf kelimeler; hızlı ön eleme (`PREFILTER`) ve CT için sıkı kapı (`is_candidate_ct`) |
-| `enrich.py` | Pasif kontrol: DNS çözümü ve ön sayfanın başlığı/metni (tarama yok) |
-| `classify.py` | Bedrock veya OpenRouter üzerinden olasılık, ürün, açık türü ve tahmini ciddiyeti JSON olarak döndürür |
-| `cve.py` | NVD API ile eşleştirme, CVSS ve öncü süre (lead time) |
-| `store.py` | SQLite: adaylar, kararlar, CT okuma konumu, izleme listesi olayları |
+IIS2Bleed and NemesIIS were separate disclosures. The Microsoft result above applies only to IIS2Bleed. These examples come from earlier radar runs and do not measure the accuracy of the OpenAI classifier introduced in this revision.
 
-## İzleme listesi ("site uyanıyor")
+A separate hosted, registration-feed-only run for December 9, 2026 processed 696,322 domain names. It selected 15 candidates, classified all 15, and returned zero verified CVE matches. That run did not include certificate logs. Candidate counts measure review volume and cannot be used as counts of vulnerabilities found.
 
-Skoru 0.5 ve üzeri, "eski" ya da "alakasız" olmayan ve son 60 günde görülen adaylar izlenir.
-Her biri için en fazla bir kez şu olaylar bildirilir:
+## How a signal becomes a match
 
-| Olay | Ne zaman |
-|---|---|
-| `first_cert` | Domain veya bir alt domain'i için ilk TLS sertifikası CT'de görüldü (saatlik) |
-| `site_live` | Boş/park edilmiş sayfa gerçek içerik sunmaya başladı (günlük kontrol) |
-| `cve_on_page` | Sayfada bir CVE numarası belirdi (günlük kontrol) |
+1. **Collect names.** The classic CT reader follows public certificate logs. The tiled reader consumes static CT log tiles and saves its position. The daily registration reader combines smet.cz and WhoisDS. SQLite keeps one candidate per brand label, so names under several suffixes can share a record.
+2. **Filter cheaply.** Name patterns such as `<product>2shell` and `<product>bleed` identify candidates for review. The CT path uses a product vocabulary for noisy patterns. A cheap match is enough to enter the review queue.
+3. **Read public context.** The enrichment step resolves DNS and requests the front page. It records clues such as a page title, a short text extract and CVE IDs. It does not test hosts for vulnerabilities.
+4. **Ask OpenAI.** The Python classifier sends the domain, matched rules, source and available page snapshot to the OpenAI Responses API. It treats page text as untrusted. A strict JSON schema captures product, vulnerability class, estimated severity, disclosure stage, confidence and rationale. Requests use `store=False`. Only run this step on data you are permitted to send to OpenAI.
+5. **Prioritize and watch.** Negative verdicts are capped at 0.3 and historical disclosures at 0.4. The standard alert threshold is 0.7. The watchlist includes eligible candidates scoring at least 0.5 from the last 60 days. Watch events include the first certificate, a page becoming live and the appearance of a CVE ID. Changed pages are reassessed. Alerts go to stdout and optionally to Slack or SNS.
+6. **Correlate with public records.** The matcher first looks up CVE IDs found on the page. Otherwise it searches NVD for the label and checks descriptions and reference URLs. It stores the CVE ID, NVD publication time and CVSS when available, and revisits matches with missing scores. Review the advisory before publishing a result, especially when a page mentions several CVEs.
 
-Sayfa değiştiğinde sınıflandırıcı adayı yeniden değerlendirir. Aday artık alakasız görünüyorsa olay bildirilmez.
+The stored lead time is NVD publication time minus the first observation. A positive value means the domain appeared earlier. Publication in NVD, vendor patch release, and the first public technical write-up can have different timestamps. The model's severity estimate is separate from a published CVSS score.
 
-## Kurulum
+## Run locally
+
+Use Python 3.11 or newer and `uv`. From the repository root:
 
 ```bash
-uv sync
-uv run pytest
-```
-
-## Kullanım
-
-```bash
-# Tek bir ismi filtreyle puanla
+uv sync --frozen
+uv run pytest -q
 uv run radar check react2shell.com
-
-# CT loglarından yeni girdileri oku (her logdan en fazla 5000 girdi)
-uv run radar -v ingest-ct --max-logs 10
-
-# Tiled CT loglarını oku (varsayılan Let's Encrypt, en fazla 240 sn)
-uv run radar -v ingest-tiled
-
-# İzleme listesindeki siteleri yeniden kontrol et
-uv run radar -v watch
-
-# Dünkü yeni domain listesini oku
-uv run radar ingest-nrd
-
-# Adımlar tek tek
-uv run radar enrich
-uv run radar classify
-uv run radar alert --min-score 0.7
-uv run radar correlate
-
-# Hepsi birden (cron için)
-uv run radar run --nrd
-
-# Sonuçlar
-uv run radar list --min-score 0.5
 ```
 
-### Ortam değişkenleri
+The last command only runs the local name filter. It needs no credentials or network access. To run the model, supply `OPENAI_API_KEY` through your shell's secret manager. The default model is `gpt-4o-mini`. API usage is billed to the associated OpenAI project. A ChatGPT browser session is not used.
 
-| Değişken | Açıklama |
-|---|---|
-| `RADAR_BACKEND` | `openrouter` veya `bedrock`. Boşsa `OPENROUTER_API_KEY` varsa OpenRouter, yoksa Bedrock |
-| `OPENROUTER_API_KEY` | OpenRouter anahtarı |
-| `AWS_REGION` | Bedrock bölgesi (varsayılan `us-east-1`). AWS kimlik bilgileri standart zincirden okunur |
-| `RADAR_MODEL` | Seçilen sağlayıcıdaki model kimliği. Sağlayıcıya göre varsayılanlar [classify.py](src/radar/classify.py) içinde `DEFAULT_MODELS` altında tanımlıdır. |
-| `SLACK_WEBHOOK_URL` | Ayarlıysa uyarılar Slack'e de gider |
-| `NVD_API_KEY` | NVD API anahtarı (opsiyonel, rate limit'i yükseltir) |
-| `RADAR_TILED_OPERATORS` | Okunacak tiled log operatörleri, virgülle (varsayılan `Let's Encrypt`; `Geomys` için iletişim adresi gerekir) |
-| `RADAR_TILED_BUDGET` | Tiled logların çalıştırma başına toplam süresi, saniye (varsayılan 240) |
-| `RADAR_CONTACT_EMAIL` | User-Agent'a eklenen iletişim adresi (opsiyonel) |
-
-Bedrock'ta model isteği reddederse (`stop_reason: refusal`) istemci yedek modeli dener.
-O da (ya da OpenRouter'da ilk model) reddederse aday "refused" olarak kaydedilir ve pipeline durmaz.
-
-## Bilinen sınırlar / yapılacaklar
-
-- Tiled loglardan varsayılan olarak sadece Let's Encrypt okunuyor. Google, IPng ve TrustAsia sadece
-  büyük "data tile" sunuyor (saatte GB'larca); `RADAR_TILED_OPERATORS` ile açılabilir ama ayrı bir
-  Lambda'ya bölünmesi gerekir. Geomys için `RADAR_CONTACT_EMAIL` gerekir.
-- CT'den gelen `x-bleed/x-break...` isimleri sadece bilinen bir ürün adıyla başlıyorsa aday olur;
-  yeni ve "yaratıcı" bir ürün adı CT'de kaçabilir, ertesi gün yeni domain listesinden gelir.
-- Busy klasik loglar saatte ~900 bin kayıt büyüyor; okuyucu geride kalınca başa atlar (arayı okumaz).
-- Ücretsiz yeni domain listeleri ülke uzantılarında (.io, .sh, .de) zayıf. ICANN CZDS veya ücretli bir besleme eklenebilir.
-- Domain almadan GitHub Pages vb. kullanan duyurular sadece CT üzerinden (alt domain olarak) yakalanır.
-
-## AWS'de çalıştırma
-
-`deploy/template.yaml` tek bir CloudFormation stack'i kurar:
-
-- **Lambda** (`vuln-domain-radar`, Python 3.12, arm64): her saat başı +5 dk çalışır. Her saat CT
-  loglarını (klasik + tiled) okur, adayları zenginleştirir, sınıflandırır, uyarı yollar. Günde bir kez
-  (`DailyHourUtc`, varsayılan 06 UTC) yeni domain listelerini okur, izleme listesini kontrol eder ve
-  NVD eşleştirmesi yapar. Süre dolmaya 75 sn kala kalan adımlar atlanır ki durum S3'e kaydedilsin.
-- **S3 bucket**: SQLite durum dosyası (`state/radar.db`), sürümlü ve şifreli.
-- **SNS topic**: uyarılar; `AlertEmail` verilirse e-posta aboneliği.
-- **EventBridge Scheduler**: tek saatlik tetikleyici, yeniden deneme kapalı (çalışmalar üst üste binmez).
-
-OpenRouter anahtarı SSM Parameter Store'da SecureString olarak durur:
+The following sequence keeps the example in its own SQLite file. Choose a completed UTC day for a daily feed. The enrichment step contacts candidate domains and the classification step makes paid API requests.
 
 ```bash
-aws ssm put-parameter --name /vuln-domain-radar/openrouter-api-key --type SecureString --value "$OPENROUTER_API_KEY"
+uv run radar --db review.db ingest-nrd --date 2026-12-09
+uv run radar --db review.db enrich --limit 10
+uv run radar --db review.db classify --limit 10
+uv run radar --db review.db list --min-score 0.5 --json
+uv run radar --db review.db correlate
 ```
 
-Kurulum ve elle bir çalıştırma:
+Use `ingest-ct --max-logs 10` for classic logs, `ingest-tiled --budget 240` for tiled logs, and `watch` to check eligible candidates again. Run `alert --min-score 0.7` to send pending notifications. The combined `run --nrd` command includes ingestion, enrichment, model review, watch checks, notifications and correlation. Use `uv run radar --help` or a subcommand's `--help` for its switches.
+
+## Configuration
+
+| Setting | Purpose |
+| --- | --- |
+| `OPENAI_API_KEY` | Credential for direct requests to OpenAI. Keep it outside Git. |
+| `RADAR_MODEL` | Optional OpenAI model ID. Choose one supporting strict structured output. |
+| `NVD_API_KEY` | Optional NVD credential for correlation. |
+| `SLACK_WEBHOOK_URL`, `RADAR_SNS_TOPIC_ARN` | Optional notification destinations. |
+| `RADAR_TILED_OPERATORS`, `RADAR_TILED_BUDGET` | Tiled log operators and Lambda time budget in seconds. Defaults are Let's Encrypt and 240 seconds. |
+| `RADAR_CONTACT_EMAIL` | Operator contact in the HTTP user agent. Some CT operators require one. |
+| `RADAR_BUCKET`, `RADAR_STATE_KEY` | Lambda state bucket and SQLite object key, normally supplied by the stack. |
+| `RADAR_DAILY_HOUR`, `RADAR_ALERT_MIN_SCORE` | UTC hour for daily work and Lambda alert threshold. Defaults are 6 and 0.7. |
+| `RADAR_ENRICH_LIMIT`, `RADAR_CLASSIFY_LIMIT` | Per-invocation limits for enrichment and model review. Defaults are 150 and 100. |
+| `RADAR_OPENAI_PARAM` | Name of the SSM SecureString holding the OpenAI key for Lambda. |
+
+The Python runtime always calls the official OpenAI endpoint. A refusal is recorded with a zero score. Failed or incomplete initial classifications remain eligible for retry. The separate hosted daily-feed service has its own deployment, credentials and database.
+
+## Deploy the Python radar on AWS
+
+The [CloudFormation template](deploy/template.yaml) provisions a Python 3.12 ARM64 Lambda, a versioned encrypted S3 state bucket, an SNS topic and an EventBridge schedule. Lambda downloads SQLite at startup and uploads it at the end. The scheduler invokes the function at five minutes past each UTC hour. At the configured daily hour it adds registration ingestion, watch checks and NVD correlation. The handler reserves 75 seconds for shutdown and state upload. Avoid overlapping manual runs against the same S3 state object.
+
+1. Configure an AWS profile and region. Store your OpenAI key as an SSM SecureString named `/vuln-domain-radar/openai-api-key` in the deployment region. For a different parameter name, pass `OpenAIParamName` to the deployment script.
+2. Run the script below from a machine with the AWS CLI, Bash, zip and uv. It builds ARM64 dependencies, uploads a content-addressed archive and updates the stack. Deployment creates billable AWS resources. If migrating an existing stack, reset any old provider-specific `ModelId` override to the chosen OpenAI model.
+3. Confirm the SNS subscription if email alerts are enabled. Check the Lambda logs for classification errors and inspect the saved database for results.
 
 ```bash
-AWS_PROFILE=<profil> deploy/deploy.sh AlertEmail=ekip@ornek.com
-aws lambda invoke --function-name vuln-domain-radar --payload '{"steps":["nrd","enrich","classify","alert"]}' \
-  --cli-binary-format raw-in-base64-out out.json
+AWS_PROFILE=my-profile AWS_REGION=us-east-1 deploy/deploy.sh \
+  ModelId=gpt-4o-mini AlertEmail=team@example.com
 ```
 
-## Veri kaynakları ve atıf
+To verify credentials and the model from the deployed Lambda, invoke a single synthetic classification. This makes one billable request without opening the state database or sending an alert.
 
-Yeni kayıtlı domain verisi şu kaynaklardan gelir:
+```bash
+aws lambda invoke --profile my-profile --region us-east-1 \
+  --function-name vuln-domain-radar --cli-binary-format raw-in-base64-out \
+  --payload '{"check_model":true}' model-check.json
+cat model-check.json
+```
 
-- [smet.cz](https://smet.cz/nrd/), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) lisansıyla.
-- [WhoisDS.com](https://www.whoisds.com/newly-registered-domains) ücretsiz günlük listesi.
-- Sertifika verisi herkese açık Certificate Transparency loglarından (Let's Encrypt, Cloudflare,
-  DigiCert, Sectigo, TrustAsia) okunur. CVE ve CVSS bilgisi [NVD](https://nvd.nist.gov/) API'sinden gelir;
-  bu ürün NVD API'sini kullanır ancak NVD tarafından onaylanmış veya sertifikalandırılmış değildir.
+## Coverage and limitations
 
-Bu kaynaklardan gelen her uyarı, ilgili kaynağın atfını mesajın sonunda taşır.
+Disclosures without a distinctive domain or certificate can be missed entirely. The CT vocabulary can miss new product names. Busy classic logs may advance faster than the reader, and the default tiled set excludes operators that require large downloads. Free registration feeds have uneven coverage across suffixes. Parked sites, training exercises and unrelated businesses can match naming rules. A high model score is a reason for human review. It cannot substitute for a vendor advisory or establish exploitability.
 
-## Katkılar
+## Source map and acknowledgments
 
-Codex bu sürümde README ve komut satırı yardımını gözden geçirerek sınıflandırıcının hem Bedrock hem de OpenRouter ile kullanılabildiğini belgeledi.
+| Files | Responsibility |
+| --- | --- |
+| [sources](src/radar/sources), [filters.py](src/radar/filters.py), [ct_vocab.py](src/radar/ct_vocab.py) | Ingest names and select candidates. |
+| [enrich.py](src/radar/enrich.py), [classify.py](src/radar/classify.py) | Gather public context and produce a structured verdict. |
+| [pipeline.py](src/radar/pipeline.py), [store.py](src/radar/store.py) | Coordinate work, persist observations and track watch events. |
+| [notify.py](src/radar/notify.py), [cve.py](src/radar/cve.py) | Deliver notifications and correlate with published CVEs. |
+| [cli.py](src/radar/cli.py), [aws_lambda.py](src/radar/aws_lambda.py), [tests](tests) | Local commands, scheduled execution and regression tests. |
+
+Registration data comes from [smet.cz](https://smet.cz/nrd/) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) and the [WhoisDS daily feed](https://www.whoisds.com/newly-registered-domains). Certificate data comes from public CT logs. This product uses the [NVD API](https://nvd.nist.gov/developers) and is neither endorsed nor certified by NVD.
+
+Codex contributed the direct OpenAI integration, its tests and this English documentation. See the [MIT license](LICENSE) and Git history for project licensing and contributions.

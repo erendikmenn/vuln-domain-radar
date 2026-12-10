@@ -1,4 +1,4 @@
-"""Language model classifier (Amazon Bedrock or OpenRouter) for pre-filtered candidates.
+"""Language model classifier (OpenAI Responses API) for pre-filtered candidates.
 
 The keyword filter is noisy by design. The model looks at the name, the matched
 rules and the passive enrichment, and decides whether the domain looks like a
@@ -13,30 +13,16 @@ import os
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 
-from anthropic import Anthropic, AnthropicBedrockMantle, BetaRefusalFallbackMiddleware
+from openai import OpenAI
 
-OPENROUTER_BASE_URL = "https://openrouter.ai/api"
-DEFAULT_MODELS = {
-    "bedrock": "anthropic.claude-opus-5-5",
-    "openrouter": "anthropic/claude-opus-5.5",
-}
-FALLBACK_MODEL = "anthropic.claude-opus-4-8"
+DEFAULT_MODEL = "gpt-4o-mini"
 HISTORICAL_CAP = 0.4
 CLIENT_TIMEOUT = 60.0  # seconds; the SDK default (minutes) could outlive the Lambda
 
 
-def backend() -> str:
-    """``RADAR_BACKEND`` wins; otherwise OpenRouter when its key is set, else Bedrock."""
-    explicit = os.environ.get("RADAR_BACKEND")
-    if explicit:
-        if explicit not in DEFAULT_MODELS:
-            raise ValueError(f"RADAR_BACKEND must be one of {sorted(DEFAULT_MODELS)}")
-        return explicit
-    return "openrouter" if os.environ.get("OPENROUTER_API_KEY") else "bedrock"
-
-
 def default_model() -> str:
-    return os.environ.get("RADAR_MODEL") or DEFAULT_MODELS[backend()]
+    return os.environ.get("RADAR_MODEL") or DEFAULT_MODEL
+
 
 SYSTEM_PROMPT = """\
 You triage newly seen internet domain names for a defensive security team.
@@ -115,25 +101,8 @@ class Verdict:
     refused: bool = False
 
 
-def make_client(region: str | None = None):
-    """Anthropic SDK client for the selected backend.
-
-    OpenRouter exposes an Anthropic-compatible Messages endpoint, so the same
-    SDK and request shape work there. On Bedrock a client-side refusal
-    fallback to the previous Opus is registered.
-    """
-    if backend() == "openrouter":
-        return Anthropic(
-            base_url=OPENROUTER_BASE_URL,
-            auth_token=os.environ["OPENROUTER_API_KEY"],
-            api_key=None,
-            timeout=CLIENT_TIMEOUT,
-        )
-    return AnthropicBedrockMantle(
-        aws_region=region or os.environ.get("AWS_REGION", "us-east-1"),
-        timeout=CLIENT_TIMEOUT,
-        middleware=[BetaRefusalFallbackMiddleware([{"model": FALLBACK_MODEL}])],
-    )
+def make_client() -> OpenAI:
+    return OpenAI(base_url="https://api.openai.com/v1", timeout=CLIENT_TIMEOUT, max_retries=0)
 
 
 def build_prompt(candidate: dict, today: date | None = None) -> str:
@@ -150,22 +119,21 @@ def build_prompt(candidate: dict, today: date | None = None) -> str:
 
 
 def classify(candidate: dict, client, model: str | None = None) -> Verdict:
-    response = client.beta.messages.create(
+    response = client.responses.create(
         model=model or default_model(),
-        max_tokens=2048,
-        system=SYSTEM_PROMPT,
-        output_config={
-            "effort": "low",
-            "format": {"type": "json_schema", "schema": VERDICT_SCHEMA},
-        },
-        messages=[{"role": "user", "content": build_prompt(candidate)}],
+        instructions=SYSTEM_PROMPT,
+        input=build_prompt(candidate),
+        store=False,
+        max_output_tokens=2048,
+        text={"format": {"type": "json_schema", "name": "verdict",
+                         "strict": True, "schema": VERDICT_SCHEMA}},
     )
-    if response.stop_reason == "refusal":
-        category = getattr(response.stop_details, "category", None)
-        return Verdict(data={"refused": True, "category": category}, score=0.0, refused=True)
-
-    text = next(b.text for b in response.content if b.type == "text")
-    data = json.loads(text)
+    if response.status != "completed":
+        raise ValueError(f"OpenAI response was {response.status}")
+    for item in response.output:
+        if item.type == "message" and any(part.type == "refusal" for part in item.content):
+            return Verdict(data={"refused": True}, score=0.0, refused=True)
+    data = json.loads(response.output_text)
     score = float(data["confidence"]) if data["likely_disclosure"] else min(
         float(data["confidence"]), 0.3
     )

@@ -46,11 +46,11 @@ def scheduled_steps(now: datetime, daily_hour: int) -> list[str]:
 
 def _load_secrets() -> None:
     """Copy secrets from SSM Parameter Store into the environment, once."""
-    name = os.environ.get("RADAR_OPENROUTER_PARAM")
-    if name and not os.environ.get("OPENROUTER_API_KEY"):
+    name = os.environ.get("RADAR_OPENAI_PARAM")
+    if name and not os.environ.get("OPENAI_API_KEY"):
         ssm = boto3.client("ssm")
         value = ssm.get_parameter(Name=name, WithDecryption=True)["Parameter"]["Value"]
-        os.environ["OPENROUTER_API_KEY"] = value
+        os.environ["OPENAI_API_KEY"] = value
 
 
 def _download(s3, bucket: str, key: str) -> None:
@@ -66,6 +66,16 @@ def _download(s3, bucket: str, key: str) -> None:
 
 def handler(event: dict | None, context: object = None) -> dict:
     event = event or {}
+    if event.get("check_model") is True:
+        # One fixed input, without touching the shared state or sending an alert.
+        from radar import classify
+        _load_secrets()
+        with classify.make_client() as client:
+            verdict = classify.classify(
+                {"domain": "example.invalid", "label": "example", "source": "self-test"}, client
+            )
+        return {"model": classify.default_model(), "stage": verdict.data.get("disclosure_stage"),
+                "refused": verdict.refused}
     if event.get("scheduled"):
         steps = scheduled_steps(datetime.now(UTC), int(os.environ.get("RADAR_DAILY_HOUR", "6")))
     else:

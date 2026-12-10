@@ -29,7 +29,7 @@ def test_handler_persists_state_between_runs(tmp_path, monkeypatch):
     monkeypatch.setattr(aws_lambda, "DB_PATH", str(tmp_path / "radar.db"))
     monkeypatch.setattr(aws_lambda.boto3, "client", lambda name: s3)
     monkeypatch.setenv("RADAR_BUCKET", "b")
-    monkeypatch.delenv("RADAR_OPENROUTER_PARAM", raising=False)
+    monkeypatch.delenv("RADAR_OPENAI_PARAM", raising=False)
 
     def fake_nrd(store, day):
         ev = DomainEvent("foo2shell.com", "smet", datetime(2026, 11, 26, tzinfo=UTC))
@@ -62,7 +62,7 @@ def test_handler_skips_steps_when_lambda_time_runs_out(tmp_path, monkeypatch):
     monkeypatch.setattr(aws_lambda, "DB_PATH", str(tmp_path / "radar.db"))
     monkeypatch.setattr(aws_lambda.boto3, "client", lambda name: s3)
     monkeypatch.setenv("RADAR_BUCKET", "b")
-    monkeypatch.delenv("RADAR_OPENROUTER_PARAM", raising=False)
+    monkeypatch.delenv("RADAR_OPENAI_PARAM", raising=False)
     monkeypatch.setattr(pipeline, "ingest_ct", lambda *a, **k: (_ for _ in ()).throw(AssertionError("ran")))
 
     class Ctx:
@@ -80,7 +80,7 @@ def test_failing_step_does_not_stop_the_others(tmp_path, monkeypatch):
     monkeypatch.setattr(aws_lambda, "DB_PATH", str(tmp_path / "radar.db"))
     monkeypatch.setattr(aws_lambda.boto3, "client", lambda name: s3)
     monkeypatch.setenv("RADAR_BUCKET", "b")
-    monkeypatch.delenv("RADAR_OPENROUTER_PARAM", raising=False)
+    monkeypatch.delenv("RADAR_OPENAI_PARAM", raising=False)
 
     def boom(*a, **k):
         raise RuntimeError("gstatic 503")
@@ -91,3 +91,19 @@ def test_failing_step_does_not_stop_the_others(tmp_path, monkeypatch):
     assert result["errors"] == ["tiled: RuntimeError: gstatic 503"]
     assert result["ct"] == (5, 0) and result["alerts"] == 0
     assert "state/radar.db" in s3.objects
+
+
+def test_model_check_does_not_open_state_or_notify(monkeypatch):
+    from contextlib import nullcontext
+    from radar import classify
+    monkeypatch.delenv("RADAR_BUCKET", raising=False)
+    monkeypatch.delenv("RADAR_OPENAI_PARAM", raising=False)
+    monkeypatch.delenv("RADAR_MODEL", raising=False)
+    monkeypatch.setattr(classify, "make_client", lambda: nullcontext(object()))
+    def verdict(candidate, client):
+        assert candidate["domain"] == "example.invalid"
+        return classify.Verdict({"disclosure_stage": "not_applicable"}, 0)
+    monkeypatch.setattr(classify, "classify", verdict)
+    assert aws_lambda.handler({"check_model": True}) == {
+        "model": classify.DEFAULT_MODEL, "stage": "not_applicable", "refused": False,
+    }
